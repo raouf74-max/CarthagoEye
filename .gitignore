@@ -1,0 +1,46 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.bridge-venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# JavaScript
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Temporary browser test artifacts
+.playwright-mcp/
+
+# Local data and generated geospatial artifacts
+data/
+# Shared silent-runner job workspaces (staged inputs, stage grids, reports)
+workspaces/
+*.tif
+*.tiff
+*.grd
+*.prj
+*.gpkg
+*.las
+*.laz
+desktop_bridge/.venv/
+desktop_bridge/exports/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

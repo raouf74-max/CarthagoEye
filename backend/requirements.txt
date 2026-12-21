@@ -1,0 +1,14 @@
+fastapi==0.115.12
+python-multipart==0.0.20
+uvicorn[standard]==0.34.0
+pydantic-settings==2.8.1
+sqlalchemy==2.0.39
+psycopg[binary]==3.2.6
+geoalchemy2==0.17.1
+httpx==0.28.1
+pystac-client==0.9.1
+planetary-computer==1.0.0
+numpy==2.5.5
+rasterio==1.5.2
+scipy==1.18.1
+pyproj==3.8.0
