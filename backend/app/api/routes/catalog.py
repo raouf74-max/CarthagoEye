@@ -88,6 +88,9 @@ class CommercialProvider(str, Enum):
     prisma = "prisma"
     saocom = "saocom"
     jaxa_conae = "jaxa_conae"
+    # Open Umbra SAR STAC archive. Routed through the public STAC client so the
+    # frontend "Umbra Open Data" option works without a commercial API key.
+    umbra_open_data = "umbra_open_data"
 
 
 class AreaTimeSearch(BaseModel):
@@ -136,8 +139,10 @@ class PublicCatalogSearch(AreaTimeSearch):
 
     @model_validator(mode="after")
     def validate_cloud_filter(self) -> PublicCatalogSearch:
-        if self.dataset in NON_OPTICAL_DATASETS and self.max_cloud_cover is not None:
-            raise ValueError("Cloud cover filtering does not apply to SAR, DEM, or altimetry datasets.")
+        # Cloud cover is meaningless for SAR/DEM/altimetry datasets: silently
+        # ignore the value instead of rejecting the request with a 422 error.
+        if self.dataset in NON_OPTICAL_DATASETS:
+            self.max_cloud_cover = None
         return self
 
 
@@ -222,6 +227,20 @@ def search_commercial_catalog(
         CommercialProvider.jaxa_conae: JaxaConaeConnector,
     }
     try:
+        if provider == CommercialProvider.umbra_open_data:
+            # Open Umbra SAR archive: query the public STAC catalog directly
+            # with the umbra-sar collection instead of the keyed commercial
+            # connector. Cloud cover is meaningless for SAR, so ignore it.
+            return search_public_catalog(
+                catalog=CommercialProvider.umbra_open_data.value,
+                dataset=SatelliteDataset.umbra_sar.value,
+                bbox=request.bbox,
+                geometry=request.geometry,
+                start_date=request.start_date,
+                end_date=request.end_date,
+                max_cloud_cover=None,
+                limit=request.limit,
+            )
         connector = connectors[provider]()
         arguments = {
             "bbox": request.bbox,
@@ -239,3 +258,17 @@ def search_commercial_catalog(
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except ProviderAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except CatalogDatasetUnavailableError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except CatalogUpstreamError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Catalog '{exc.catalog}' failed"
+                + (
+                    f" with upstream HTTP {exc.upstream_status}."
+                    if exc.upstream_status
+                    else "."
+                )
+            ),
+        ) from exc

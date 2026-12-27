@@ -252,17 +252,123 @@ RUNNER_MODULES = {
     "qgis": qgis_runner,
 }
 
+#: One execution lock per engine: the Surfer runner shares the COM export
+#: lock with the legacy /api/v1/surfer path (a single hidden Surfer session
+#: at a time), while SNAP and QGIS child processes are independent and may
+#: execute concurrently.
+RUNNER_LOCKS: dict[str, threading.Lock] = {
+    "surfer": EXPORT_LOCK,
+    "snap": threading.Lock(),
+    "qgis": threading.Lock(),
+}
+
+#: Hard ceiling for a single silent runner execution (Surfer/SNAP/QGIS).
+#: A wedged engine must never hold the execute request - and with it
+#: EXPORT_LOCK - hostage forever: when the ceiling is hit the job is
+#: finalized as 'failed' with the timeout as the explicit error reason and
+#: the request is released. Override with RUNNER_EXECUTE_TIMEOUT_SECONDS.
+try:
+    RUNNER_EXECUTE_TIMEOUT_SECONDS = max(
+        5.0,
+        float(os.environ.get("RUNNER_EXECUTE_TIMEOUT_SECONDS", "300") or "300"),
+    )
+except ValueError:
+    RUNNER_EXECUTE_TIMEOUT_SECONDS = 300.0
+
+#: How often the periodic stale-job reaper scans for jobs whose bridge
+#: thread is gone (restart mid-run, lost finalize). Override with
+#: RUNNER_STALE_REAPER_INTERVAL_SECONDS.
+try:
+    STALE_REAPER_INTERVAL_SECONDS = max(
+        5.0,
+        float(
+            os.environ.get("RUNNER_STALE_REAPER_INTERVAL_SECONDS", "30") or "30"
+        ),
+    )
+except ValueError:
+    STALE_REAPER_INTERVAL_SECONDS = 30.0
+
+#: Job ids whose execute request is currently owned by this bridge process.
+#: The periodic reaper skips its pass while this set is non-empty so a
+#: legitimately slow engine inside its execute-timeout window is never
+#: reaped (reap_stale_running_jobs judges purely by 'updated_at' age).
+_ACTIVE_EXECUTIONS: set[str] = set()
+_ACTIVE_EXECUTIONS_LOCK = threading.Lock()
+_STOP_REAPER = threading.Event()
 
 
+def _call_with_timeout(
+    func: Any,
+    *args: Any,
+    timeout: float,
+    timeout_detail: str,
+    timeout_status: int = 504,
+    **kwargs: Any,
+) -> Any:
+    """Run ``func`` on a daemon thread bounded by a hard wall-clock timeout.
 
-def _load_repo_dotenv(dotenv_path: Path | None = None) -> None:
-    path = dotenv_path or Path(__file__).resolve().parents[1] / ".env"
+    A wedged call (hidden Surfer COM session, frozen gpt.exe, ...) must
+    never hang the request thread forever. When the timeout elapses the
+    daemon worker is abandoned in the background and a RunnerError carrying
+    ``timeout_detail`` is raised so the caller can fail the job with an
+    explicit reason. The abandoned worker never touches ``job.json`` (only
+    the request thread finalizes jobs), so a late result can never
+    overwrite the 'failed' status with a stale success.
+    """
+    outcome: dict[str, Any] = {}
+    finished = threading.Event()
+
+    def _worker() -> None:
+        try:
+            outcome["result"] = func(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on waiter thread
+            outcome["error"] = exc
+        finally:
+            finished.set()
+
+    name = getattr(func, "__name__", "runner-call")
+    worker = threading.Thread(
+        target=_worker, name=f"timeout-guard-{name}", daemon=True
+    )
+    worker.start()
+    if not finished.wait(timeout):
+        LOG.warning(
+            "%s exceeded its %.0f second timeout and was abandoned", name, timeout
+        )
+        raise RunnerError(timeout_detail, timeout_status)
+    error = outcome.get("error")
+    if error is not None:
+        raise error
+    return outcome["result"]
+
+
+def _reap_stale_running_jobs_periodically() -> None:
+    """Periodically auto-fail jobs wedged in 'running' beyond the stale timeout.
+
+    The pass is skipped while this process owns live executions: a slow but
+    legitimate engine inside its ``RUNNER_EXECUTE_TIMEOUT_SECONDS`` window
+    must not be reaped, while jobs orphaned by an earlier bridge crash are
+    still converted to 'failed' with an explicit reason.
+    """
+    while not _STOP_REAPER.wait(STALE_REAPER_INTERVAL_SECONDS):
+        with _ACTIVE_EXECUTIONS_LOCK:
+            active = bool(_ACTIVE_EXECUTIONS)
+        if active:
+            continue
+        try:
+            runner_common.reap_stale_running_jobs()
+        except Exception:  # noqa: BLE001 - reaper must never kill the bridge
+            LOG.exception("Periodic stale-job reaper failed")
+
+
+def _dotenv_pairs(path: Path) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
     if not path.is_file():
-        return
+        return pairs
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return
+        return pairs
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -279,7 +385,26 @@ def _load_repo_dotenv(dotenv_path: Path | None = None) -> None:
         ):
             cleaned = cleaned[1:-1]
         if cleaned:
-            os.environ.setdefault(key, cleaned)
+            pairs.append((key, cleaned))
+    return pairs
+
+
+def _load_repo_dotenv(dotenv_path: Path | None = None) -> None:
+    """Load the repo-root ``.env`` plus the bridge-local ``desktop_bridge/.env``.
+
+    Variables already present in the process environment always win. When the
+    same key is defined in both files, the bridge-local ``desktop_bridge/.env``
+    value takes precedence over the repo-root one.
+    """
+    if dotenv_path is not None:
+        for key, value in _dotenv_pairs(dotenv_path):
+            os.environ.setdefault(key, value)
+        return
+    bridge_env = Path(__file__).resolve().parent / ".env"
+    repo_env = Path(__file__).resolve().parents[1] / ".env"
+    for path in (bridge_env, repo_env):
+        for key, value in _dotenv_pairs(path):
+            os.environ.setdefault(key, value)
 
 
 def _bridge_token() -> str | None:
@@ -319,7 +444,39 @@ def _runner_status_payload() -> dict[str, Any]:
     }
 
 
+def _validate_runner_payload(payload: bytes) -> None:
+    """Decode-time gate for bridge-prepared runner jobs.
+
+    The backend enforces a cheap magic-bytes check when it stages a job;
+    this validates the actual raster (driver, dimensions, decoded pixel cap,
+    CRS) before the payload is accepted on the bridge side, so an oversized
+    or corrupt GeoTIFF fails fast instead of wedging a silent engine later.
+    """
+    try:
+        with MemoryFile(payload) as memory_file:
+            with memory_file.open() as dataset:
+                if dataset.driver != "GTiff":
+                    raise BridgeError("يقبل الجسر ملف GeoTIFF للمشتغلات فقط.")
+                if dataset.width < 1 or dataset.height < 1:
+                    raise BridgeError("أبعاد GeoTIFF غير صالحة.")
+                if dataset.width * dataset.height > runner_common.MAX_RASTER_PIXELS:
+                    raise BridgeError(
+                        "حجم شبكة التحليل يتجاوز الحد المحلي البالغ "
+                        f"{runner_common.MAX_RASTER_PIXELS:,} بكسل.",
+                        413,
+                    )
+                if dataset.crs is None:
+                    raise BridgeError("يتطلب الجسر GeoTIFF محدد الإحداثيات.")
+    except BridgeError:
+        raise
+    except (rasterio.errors.RasterioError, OSError, ValueError) as exc:
+        raise BridgeError(
+            "تعذر قراءة GeoTIFF المرسل إلى المشتغلات. أعد تشغيل التحليل.", 422
+        ) from exc
+
+
 def _handle_runner_prepare(engine: str, payload: bytes) -> dict[str, Any]:
+    _validate_runner_payload(payload)
     analysis_filter = ""
     job = runner_common.create_job(engine, payload, analysis_filter)
     return {
@@ -334,22 +491,73 @@ def _handle_runner_prepare(engine: str, payload: bytes) -> dict[str, Any]:
     }
 
 
+def _kill_job_child_processes(engine: str, job_id: str) -> None:
+    """Force-kill every silent child process tree tracked for ``job_id``.
+
+    Called whenever a runner execution fails or exceeds the hard execution
+    timeout: the abandoned worker thread can no longer be stopped from the
+    inside, so the process registry in :mod:`runner_common` is the only way
+    to reach the wedged child (gpt.exe JVM, qgis_process .bat chain, ...).
+    Failures here must never mask the original runner error.
+    """
+    try:
+        killed = runner_common.kill_job_processes(job_id)
+    except Exception:  # noqa: BLE001 - cleanup must never mask the failure
+        LOG.exception(
+            "Force-kill of tracked child processes failed for '%s' job %s",
+            engine,
+            job_id,
+        )
+        return
+    if killed:
+        LOG.warning(
+            "Force-killed %d tracked child process tree(s) of failed "
+            "'%s' runner job %s",
+            killed,
+            engine,
+            job_id,
+        )
+
+
 def _handle_runner_execute(engine: str, body: dict[str, Any]) -> dict[str, Any]:
     job_id = str(body.get("job_id", ""))
     job = runner_common.claim_job(job_id, engine)  # strict awaiting_permission gate
+    with _ACTIVE_EXECUTIONS_LOCK:
+        _ACTIVE_EXECUTIONS.add(job_id)
     try:
-        result = RUNNER_MODULES[engine].execute(job)
+        result = _call_with_timeout(
+            RUNNER_MODULES[engine].execute,
+            job,
+            timeout=RUNNER_EXECUTE_TIMEOUT_SECONDS,
+            timeout_detail=(
+                f"The {engine} runner exceeded its "
+                f"{RUNNER_EXECUTE_TIMEOUT_SECONDS:.0f} second execution "
+                "timeout; the silent engine hung and the job was marked "
+                "'failed' instead of staying 'running' forever."
+            ),
+        )
     except RunnerError as exc:
+        # Includes the execution-timeout hit: the wedged job is finalized
+        # as 'failed' with the timeout as its explicit error reason. Any
+        # silent child process tree still tracked for this job (the java.exe
+        # JVM under gpt.exe, the cmd.exe + qgis_process.exe chain, ...) is
+        # force-killed first so a wedged engine never outlives its
+        # already-failed job.
+        _kill_job_child_processes(engine, job_id)
         runner_common.finalize_job(job_id, runner_common.STATUS_FAILED, error=exc.message)
         raise
     except Exception as exc:  # noqa: BLE001 - surface as runner failure
         LOG.exception("Silent runner '%s' failed for job %s", engine, job_id)
+        _kill_job_child_processes(engine, job_id)
         runner_common.finalize_job(
             job_id, runner_common.STATUS_FAILED, error=str(exc)
         )
         raise RunnerError(
             f"The {engine} runner failed: {exc}", 500
         ) from exc
+    finally:
+        with _ACTIVE_EXECUTIONS_LOCK:
+            _ACTIVE_EXECUTIONS.discard(job_id)
     runner_common.finalize_job(
         job_id, runner_common.STATUS_COMPLETED, result=result
     )
@@ -541,7 +749,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     response = _handle_runner_prepare(engine, payload)
                 else:
                     body = self._read_json_body()
-                    with EXPORT_LOCK:
+                    with RUNNER_LOCKS[engine]:
                         response = _handle_runner_execute(engine, body)
                 self._send_json(200, response, origin)
                 return
@@ -556,10 +764,27 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             with EXPORT_LOCK:
                 grid_path = _write_surfer_grid(payload, analysis_filter)
-                com_result = surfer_runner.run_surfer_hidden(
-                    [grid_path],
-                    grid_path.with_name(f"{grid_path.stem}-contours.srf"),
-                )
+                try:
+                    com_result = _call_with_timeout(
+                        surfer_runner.run_surfer_hidden,
+                        [grid_path],
+                        grid_path.with_name(f"{grid_path.stem}-contours.srf"),
+                        timeout=surfer_runner.SURFER_COM_TIMEOUT_SECONDS,
+                        timeout_detail=(
+                            f"Surfer COM automation timed out after "
+                            f"{surfer_runner.SURFER_COM_TIMEOUT_SECONDS:.0f} "
+                            "seconds; the hidden session hung and was "
+                            "abandoned (Visible = False timeout guard)."
+                        ),
+                    )
+                except RunnerError as exc:
+                    # Timeout hit: release EXPORT_LOCK and degrade exactly
+                    # like a failed hidden COM session ("prepared" reply).
+                    com_result = {
+                        "attempted": True,
+                        "ok": False,
+                        "detail": exc.message,
+                    }
             if com_result.get("ok"):
                 status = "opened"
                 message = "تم إنشاء شبكة Surfer ومشروع كانتر مخفي (بدون نافذة) في Surfer."
@@ -627,6 +852,35 @@ def run_server() -> None:
     _load_repo_dotenv()
     allowed_origins = ", ".join(sorted(_allowed_origins()))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    # Free jobs wedged in 'running' by an earlier bridge crash/restart
+    # (hung engine, lost finalize) before the execute-once gate keeps
+    # answering 409 for them: they become 'failed' with an explicit reason.
+    try:
+        startup_reaped = runner_common.reap_stale_running_jobs()
+        if startup_reaped:
+            LOG.info(
+                "Startup reaper auto-failed %d wedged 'running' job(s): %s",
+                len(startup_reaped),
+                ", ".join(startup_reaped),
+            )
+    except Exception:  # noqa: BLE001 - cleanup must never block startup
+        LOG.exception("Startup stale-job reaper failed")
+
+    reaper = threading.Thread(
+        target=_reap_stale_running_jobs_periodically,
+        name="stale-job-reaper",
+        daemon=True,
+    )
+    reaper.start()
+    LOG.info(
+        "Stale-job reaper armed (interval %.0fs, stale after %.0fs, "
+        "execute timeout %.0fs)",
+        STALE_REAPER_INTERVAL_SECONDS,
+        runner_common.STALE_RUNNING_TIMEOUT_SECONDS,
+        RUNNER_EXECUTE_TIMEOUT_SECONDS,
+    )
+
     server = ThreadingHTTPServer((HOST, PORT), BridgeRequestHandler)
     server.daemon_threads = True
     LOG.info("Listening only on http://%s:%s", HOST, PORT)
@@ -636,6 +890,7 @@ def run_server() -> None:
     except KeyboardInterrupt:
         LOG.info("Stopping CarthagoEye Desktop Bridge.")
     finally:
+        _STOP_REAPER.set()
         server.server_close()
 
 

@@ -42,6 +42,8 @@ import {
   type SatelliteDataset,
 } from "./api";
 import {
+  createAnomalyExtrusions,
+  renderGeoTiff,
   renderValuesToPngBlob,
   type RenderedRaster,
 } from "./geoTiffRenderer";
@@ -262,7 +264,7 @@ function requiresSarPowerUnits(filter: AnalysisFilter): boolean {
   return sarPowerFilters.includes(filter);
 }
 
-/** SAR / penetrating datasets for which a cloud-cover filter is meaningless. */
+/** SAR / DEM / altimetry datasets for which a cloud-cover filter is meaningless. */
 const sarSearchDatasets: SatelliteDataset[] = [
   "sentinel-1",
   "alos-palsar",
@@ -270,6 +272,10 @@ const sarSearchDatasets: SatelliteDataset[] = [
   "nisar",
   "saocom",
   "biomass",
+  "dem",
+  "nasadem",
+  "icesat2",
+  "umbra-sar",
 ];
 
 /** Providers whose backend contract rejects a cloud-cover filter (SAR-only). */
@@ -541,6 +547,8 @@ function App() {
   const [terrainBusy, setTerrainBusy] = useState(false);
   const [terrainError, setTerrainError] = useState("");
   const [geometryError, setGeometryError] = useState("");
+  /** Active basemap: high-resolution Esri satellite imagery by default. */
+  const [basemap, setBasemap] = useState<"satellite" | "map">("satellite");
 
   // ---- Silent subsurface runners (Surfer / ESA SNAP 14 / QGIS 3.44 LTR) ----
   const [runnerStatus, setRunnerStatus] = useState<RunnerStatusResponse | null>(
@@ -637,6 +645,15 @@ function App() {
         style: {
           version: 8,
           sources: {
+            esriWorldImagery: {
+              type: "raster",
+              tiles: [
+                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+              ],
+              tileSize: 256,
+              attribution: "Esri World Imagery",
+              maxzoom: 19,
+            },
             openstreetmap: {
               type: "raster",
               tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
@@ -646,9 +663,16 @@ function App() {
           },
           layers: [
             {
+              id: "esri-world-imagery-layer",
+              type: "raster",
+              source: "esriWorldImagery",
+            },
+            {
               id: "openstreetmap-layer",
               type: "raster",
               source: "openstreetmap",
+              // OSM stays available as an option; satellite is the default.
+              layout: { visibility: "none" },
             },
           ],
         },
@@ -776,6 +800,29 @@ function App() {
       updateStudySource(map, geometry, drawingPoints);
     }
   }, [drawingPoints, geometry, mapReady]);
+
+  // Basemap toggle: only one basemap layer is visible at a time; both
+  // sources stay loaded so switching is instant.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!mapReady || !map) {
+      return;
+    }
+    if (map.getLayer("esri-world-imagery-layer")) {
+      map.setLayoutProperty(
+        "esri-world-imagery-layer",
+        "visibility",
+        basemap === "satellite" ? "visible" : "none",
+      );
+    }
+    if (map.getLayer("openstreetmap-layer")) {
+      map.setLayoutProperty(
+        "openstreetmap-layer",
+        "visibility",
+        basemap === "map" ? "visible" : "none",
+      );
+    }
+  }, [basemap, mapReady]);
 
   useEffect(() => {
     if (!mapReady || !selectedItem) {
@@ -948,7 +995,6 @@ function App() {
     try {
       const grid =
         elevationGrid ?? (await requestElevationGrid(geometry, 30));
-      const { createAnomalyExtrusions } = await import("./geoTiffRenderer");
       const features = await createAnomalyExtrusions(
         currentAnalysis.response.blob,
         currentAnalysis.response.crs,
@@ -1246,7 +1292,7 @@ function App() {
         geometry,
         startDate,
         endDate,
-        cloudCover,
+        cloudCover: cloudFilterDisabled ? null : cloudCover,
         limit: 15,
       });
       setItems(result.items);
@@ -1408,7 +1454,6 @@ function App() {
             }
           : {}),
       });
-      const { renderGeoTiff } = await import("./geoTiffRenderer");
       const raster = await renderGeoTiff(response.blob, response.crs);
       const map = mapRef.current;
       if (!map || !mapReadyRef.current) {
@@ -1537,11 +1582,29 @@ function App() {
     if (!permissionRequest) {
       return;
     }
-    const { engine, prepare } = permissionRequest;
+    const { engine } = permissionRequest;
+    const currentAnalysis = analysisRef.current;
+    if (!currentAnalysis) {
+      setPermissionRequest(null);
+      setRunnerError(
+        "انتهت صلاحية طبقة التحليل المصدر؛ أعد تشغيل التحليل الفيزيائي ثم حاول التشغيل الصامت مجدداً.",
+      );
+      return;
+    }
     setRunnerBusyEngine(engine);
     setRunnerError("");
     setRunnerMessage("");
     try {
+      // The strict execute-once gate rejects any job that already left
+      // awaiting_permission with 409 Conflict. Every press of this button
+      // stages a brand-new job (fresh job_id in awaiting_permission) and
+      // executes exactly that job, so a retry can never hit 409.
+      const prepare = await prepareRunner(
+        engine,
+        currentAnalysis.response.blob,
+        currentAnalysis.filter,
+      );
+      setPermissionRequest({ engine, prepare });
       const response = await executeRunner(engine, prepare.job_id);
       setRunnerResults((current) => ({ ...current, [engine]: response }));
       setRunnerMessage(
@@ -1549,12 +1612,14 @@ function App() {
       );
       setPermissionRequest(null);
     } catch (error) {
+      // Surface the real server/bridge failure message verbatim — it renders
+      // inside this still-open permission overlay so the user actually sees
+      // it, and the overlay stays up so they can retry with a fresh job.
       setRunnerError(
         error instanceof Error
           ? error.message
           : "فشل تشغيل المشغّل الصامت؛ راجع حالة المحرك وأعد المحاولة.",
       );
-      setPermissionRequest(null);
     } finally {
       setRunnerBusyEngine(null);
     }
@@ -2782,6 +2847,32 @@ function App() {
               <h2>شمال أفريقيا</h2>
             </div>
             <div className="map-toolbar-actions">
+              <div className="basemap-toggle" role="group" aria-label="طبقة الأساس">
+                <button
+                  type="button"
+                  className={
+                    basemap === "satellite"
+                      ? "basemap-toggle-button is-active"
+                      : "basemap-toggle-button"
+                  }
+                  onClick={() => setBasemap("satellite")}
+                  aria-pressed={basemap === "satellite"}
+                >
+                  🛰️ قمر صناعي
+                </button>
+                <button
+                  type="button"
+                  className={
+                    basemap === "map"
+                      ? "basemap-toggle-button is-active"
+                      : "basemap-toggle-button"
+                  }
+                  onClick={() => setBasemap("map")}
+                  aria-pressed={basemap === "map"}
+                >
+                  🗺️ خريطة
+                </button>
+              </div>
               {geometry && (
                 <span className="map-state"><span className="status-dot" /> منطقة الدراسة جاهزة</span>
               )}
@@ -2861,7 +2952,11 @@ function App() {
               )}
           </div>
           <div className="map-footer">
-            <span>© OpenStreetMap contributors · طبقة الأساس من خوادم OSM</span>
+            <span>
+              {basemap === "satellite"
+                ? "Esri World Imagery · طبقة الأساس عالية الدقة من أقمار الصناعية"
+                : "© OpenStreetMap contributors · طبقة الأساس من خوادم OSM"}
+            </span>
             <span>
               {threeDActive
                 ? "التضاريس: Copernicus DEM GLO-30 · ارتفاع حقيقي مع دعم محصولات الاختراق تحت السطح"
@@ -2998,6 +3093,11 @@ function App() {
               </p>
             </section>
 
+            {runnerError && (
+              <p className="message message-error" role="alert">
+                {runnerError}
+              </p>
+            )}
             <div className="permission-actions">
               <button
                 className="button button-primary"

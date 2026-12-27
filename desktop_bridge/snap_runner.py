@@ -5,7 +5,7 @@ from __future__ import annotations
 Runs the SNAP Graph Processing Tool fully headless (``-nosnapshot`` and
 ``CREATE_NO_WINDOW``) with the operator chain::
 
-    Read -> Speckle-Filter -> LinearToFromdB -> Write
+    Read -> Speckle-Filter -> BandMaths -> Write
 
 The dB output is then post-processed for subsurface interpretation: a
 regional-background residual isolates local anomalies and robust z-score
@@ -13,14 +13,17 @@ thresholding isolates high-conductivity metallic target spikes, which are
 written as their own GeoTIFF stage. A standalone JSON + HTML report is
 always produced.
 
-NOTE: the gpt.exe operator-chain syntax follows the SNAP 14 batch command
-exported by SNAP Graph Builder; override the executable with SNAP_GPT_EXE.
+NOTE: the graph is written as a temporary ``snap_graph.xml`` inside the job
+directory and executed via ``gpt.exe <snap_graph.xml>`` (the SNAP 14
+graph-file syntax, ``gpt <op>|<graph-file> [options]``); override the
+executable with SNAP_GPT_EXE.
 """
 
 import logging
 import os
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
 import rasterio
@@ -33,6 +36,12 @@ LOG = logging.getLogger("carthagoeye-bridge.snap_runner")
 DEFAULT_GPT_RELATIVE = Path(r"C:\Program Files\ESA\snap\bin\gpt.exe")
 GPT_TIMEOUT_SECONDS = 3600.0
 GPT_FILENAMES = frozenset({"gpt.exe"})
+
+#: Name of the temporary SNAP graph file written inside the job directory.
+GRAPH_FILENAME = "snap_graph.xml"
+
+#: Line prefixes that mark a real SNAP operator error in gpt output.
+SNAP_ERROR_PREFIXES = ("Error:", "OperatorException", "Caused by:")
 
 
 def detect() -> dict[str, Any]:
@@ -81,29 +90,116 @@ def _find_gpt() -> Path | None:
     return None
 
 
-def build_gpt_command(
-    gpt_exe: Path,
-    input_path: Path,
-    output_path: Path,
-    *,
-    speckle_filter: str = "Frost 5 1",
-    window_size: int = 5,
-) -> list[str]:
-    """Silent gpt.exe operator chain (Graph Builder batch syntax)."""
-    return [
-        str(gpt_exe),
-        "-nosnapshot",
-        f'Read(type=GeoTIFF,file="{input_path}")',
-        (
-            f'Speckle-Filter(filter="{speckle_filter}",windowSize={window_size},'
-            "spatialEnhancingThreshold=0.9,iterations=1,numThreads=1)"
-        ),
-        "LinearToFromdB(sourceBand=Band0)",
-        (
-            f'Write(type=GeoTIFF,file="{output_path}",'
-            'userName="carthagoeye",title="carthagoeye-snap-subsurface")'
-        ),
-    ]
+def build_snap_graph_xml(input_path: Path, output_path: Path) -> str:
+    """Build the SNAP graph XML executed by ``gpt.exe <snap_graph.xml>``.
+
+    Node chain::
+
+        Read (GeoTIFF) -> Speckle-Filter (Lee 5x5) -> BandMaths -> Write
+
+    A single-band GeoTIFF read by SNAP exposes its only band as ``band_1``
+    (not ``Band0``), and ``LinearToFromdB`` rejects generic GeoTIFFs that
+    lack specific SAR intensity metadata (Java failure at GPT.java:42). The
+    graph therefore pins ``sourceBands=band_1`` on the Speckle filter and
+    converts linear values to dB with a standard ``BandMaths`` operator
+    computing ``10 * log10(max(band_1, 1e-6))``, which evaluates cleanly on
+    any single-band GeoTIFF.
+    """
+    in_file = xml_escape(str(input_path))
+    out_file = xml_escape(str(output_path))
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<graph id="CarthagoEyeSnapSubsurface">
+  <version>1.0</version>
+  <node>
+    <id>Read</id>
+    <kernelName>Read</kernelName>
+    <sources><product>READ</product></sources>
+    <parameters>
+      <entry key="formatName" value="GeoTIFF"/>
+      <entry key="file" value="{in_file}"/>
+    </parameters>
+  </node>
+  <node>
+    <id>Speckle-Filter</id>
+    <kernelName>Speckle-Filter</kernelName>
+    <sources><product>Read</product></sources>
+    <parameters>
+      <entry key="sourceBands" value="band_1"/>
+      <entry key="filter" value="Lee"/>
+      <entry key="filterSizeX" value="5"/>
+      <entry key="filterSizeY" value="5"/>
+      <entry key="numThreads" value="1"/>
+    </parameters>
+  </node>
+  <node>
+    <id>BandMaths</id>
+    <kernelName>BandMaths</kernelName>
+    <sources><product>Speckle-Filter</product></sources>
+    <parameters>
+      <entry key="targetBands" value="name=band_db,type=float32,expression=10 * log10(max(band_1, 1e-6))"/>
+    </parameters>
+  </node>
+  <node>
+    <id>Write</id>
+    <kernelName>Write</kernelName>
+    <sources><product>BandMaths</product></sources>
+    <parameters>
+      <entry key="formatName" value="GeoTIFF"/>
+      <entry key="file" value="{out_file}"/>
+      <entry key="userName" value="carthagoeye"/>
+      <entry key="title" value="carthagoeye-snap-subsurface"/>
+    </parameters>
+  </node>
+</graph>
+"""
+
+
+def build_gpt_command(gpt_exe: Path, graph_path: Path) -> list[str]:
+    """Silent gpt.exe invocation: ``gpt.exe <snap_graph.xml>``.
+
+    SNAP 14 usage is ``gpt <op>|<graph-file> [options]`` — the graph file
+    is the first argument (this build rejects a leading ``-nosnapshot``).
+    """
+    return [str(gpt_exe), str(graph_path)]
+
+
+def extract_snap_errors(*outputs: str | None, max_lines: int = 15) -> str:
+    """Filter raw gpt.exe output down to the lines carrying the real error.
+
+    A failed gpt.exe run ends with a long Java stack trace whose
+    ``at java.base/...`` frames bury the actual operator failure printed
+    earlier (a raw tail truncation surfaced the trace tail instead of the
+    cause). Keep only the lines that start with ``Error:``,
+    ``OperatorException`` or ``Caused by:``, plus the top (non-frame) lines
+    printed before the first stack frame — the exception header (e.g.
+    ``PT.main(GPT.java:42)``) — so the real SNAP error is never hidden by
+    the bottom stack trace.
+    """
+    kept: list[str] = []
+    seen: set[str] = set()
+    for output in outputs:
+        text = output or ""
+        stack_started = False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("at "):
+                # Java stack frame: never carries the real cause, and it
+                # ends the "top lines before at java.base/" zone.
+                stack_started = True
+                continue
+            is_marker = line.startswith(SNAP_ERROR_PREFIXES)
+            is_top_header = not stack_started and (
+                "Exception" in line or "Error" in line or ".java:" in line
+            )
+            if is_marker or is_top_header:
+                if line not in seen:
+                    seen.add(line)
+                    kept.append(line)
+    if len(kept) > max_lines:
+        kept = kept[:max_lines]
+    return " | ".join(kept)
 
 
 def _read_single_band(path: Path) -> tuple[np.ndarray, np.ndarray, Any, Any]:
@@ -133,17 +229,42 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
 
     job_dir = runner_common.job_directory(str(job["job_id"]))
     job_dir.mkdir(parents=True, exist_ok=True)
-    source = runner_common.input_path(job)
+    source = runner_common.ensure_single_band_input(
+        runner_common.input_path(job), job_dir
+    )
     db_path = job_dir / "snap-dB.tif"
-    command = build_gpt_command(executable, source, db_path)
-    LOG.info("Running silent SNAP chain: %s ...", " ".join(command[2:5]))
+    graph_path = job_dir / GRAPH_FILENAME
+    graph_path.write_text(
+        build_snap_graph_xml(source, db_path), encoding="utf-8"
+    )
+    command = build_gpt_command(executable, graph_path)
+    LOG.info("Running silent SNAP graph: %s", graph_path.name)
 
-    completed = run_silent(command, cwd=executable.parent, timeout=GPT_TIMEOUT_SECONDS)
+    # Silent gpt.exe: CREATE_NO_WINDOW + no shell + no stdin (never shows a
+    # window and can never block on an invisible prompt). gpt is invoked as
+    # ``gpt.exe <snap_graph.xml>`` (SNAP 14 usage: gpt <graph-file> [options]). The child is
+    # tracked under the job id so the bridge execution-timeout guard
+    # (``_call_with_timeout``) can force-kill the whole process tree (the
+    # java.exe JVM under gpt.exe) when the engine wedges; the job is then
+    # finalized 'failed' with the real reason instead of staying 'running'
+    # forever. The internal timeout below is the last-resort net.
+    completed = run_silent(
+        command,
+        cwd=executable.parent,
+        timeout=GPT_TIMEOUT_SECONDS,
+        job_id=str(job["job_id"]),
+    )
     if completed.returncode != 0 or not db_path.is_file():
-        stderr_tail = (completed.stderr or "").strip()[-800:]
+        # Never surface the bottom Java stack trace: keep only the real
+        # SNAP error lines (Error: / OperatorException / Caused by: and the
+        # exception headers before the first "at java.base/" frame). Fall
+        # back to a raw tail only when gpt printed nothing recognizable.
+        errors = extract_snap_errors(completed.stdout, completed.stderr)
+        if not errors:
+            errors = (completed.stderr or completed.stdout or "").strip()[-800:]
         raise RunnerError(
             f"SNAP gpt.exe failed with exit code {completed.returncode}. "
-            f"{stderr_tail}",
+            f"{errors}",
             500,
         )
 
@@ -186,7 +307,7 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
     stages = [
         {
             "name": "SNAP dB",
-            "description": "Read -> Speckle-Filter -> LinearToFromdB -> Write (silent gpt.exe).",
+            "description": "Read -> Speckle-Filter -> BandMaths -> Write (silent gpt.exe).",
             "file": db_path.name,
             "statistics": array_statistics(values, valid),
         },
@@ -215,18 +336,20 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
         extra={
             "snap": {
                 "executable": str(executable),
+                "graph_file": GRAPH_FILENAME,
                 "operator_chain": [
                     "Read",
                     "Speckle-Filter",
-                    "LinearToFromdB",
+                    "BandMaths",
                     "Write",
                 ],
                 "exit_code": completed.returncode,
             }
         },
         notes=[
-            "gpt.exe ran headless with -nosnapshot and CREATE_NO_WINDOW.",
-            "Operator-chain syntax follows the SNAP 14 Graph Builder batch export.",
+            "gpt.exe ran headless (CREATE_NO_WINDOW) from the graph file.",
+            f"The graph was executed as 'gpt.exe {GRAPH_FILENAME}' "
+            "(SNAP 14 graph-file syntax).",
             "Metallic spike isolation uses robust z-score > 3 on the dB residual.",
         ],
     )
@@ -237,6 +360,7 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
         "outputs": [
             db_path.name,
             spike_path.name,
+            GRAPH_FILENAME,
             report_files["report_json"],
             report_files["report_html"],
         ],

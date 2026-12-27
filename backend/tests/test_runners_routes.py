@@ -167,7 +167,9 @@ class RunnersRoutesTests(unittest.TestCase):
 
     def test_bridge_unreachable_keeps_awaiting_permission_for_retry(self) -> None:
         fake = FakeBridgeClient(
-            execute_error=DesktopBridgeError("bridge down", 502)
+            execute_error=DesktopBridgeError(
+                "bridge down", 502, connection_failed=True
+            )
         )
         client = self._client(fake)
         bridge_patch, store_patch = self._patches(fake)

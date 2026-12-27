@@ -12,13 +12,18 @@ Executes five sequential subsurface stages on the prepared input grid:
 
 Each stage is written as a native Surfer 6 DSAA ``.grd`` (with a WKT ``.prj``
 sidecar). When Surfer COM automation is registered, a contour map project is
-also produced fully hidden (``Surfer.Application`` with ``Visible = False``);
-the grids and the standalone JSON/HTML report are the primary deliverables
-and are always produced first.
+also produced fully hidden (``Surfer.Application`` with ``Visible = False``,
+``DisplayAlerts = False``) on a dedicated COM-initialised thread with a hard
+timeout; the grids and the standalone JSON/HTML report are the primary
+deliverables and are always produced first. A hidden Surfer session that
+errors or exceeds ``SURFER_COM_TIMEOUT_SECONDS`` fails the job immediately
+with the real error message instead of wedging it in 'running' forever.
 """
 
+import concurrent.futures
 import logging
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +31,7 @@ import numpy as np
 import rasterio
 
 import runner_common
-from runner_common import RunnerError, array_statistics, build_report
+from runner_common import CREATE_NO_WINDOW, RunnerError, array_statistics, build_report
 from surfer_pipeline import (
     SURFER_NODATA_VALUE,
     write_dsaa_grd,
@@ -34,6 +39,21 @@ from surfer_pipeline import (
 )
 
 LOG = logging.getLogger("carthagoeye-bridge.surfer_runner")
+
+#: Hard ceiling for the hidden Surfer COM automation. Surfer's out-of-process
+#: COM server can block forever on a hidden modal dialog (license validation,
+#: first-run wizard, update prompt) even with ``Visible = False``; a bounded
+#: timeout converts that hang into a fast, honest failure instead of a job
+#: wedged in 'running' forever. Override with SURFER_COM_TIMEOUT_SECONDS.
+try:
+    SURFER_COM_TIMEOUT_SECONDS = max(
+        5.0, float(os.environ.get("SURFER_COM_TIMEOUT_SECONDS", "30") or "30")
+    )
+except ValueError:
+    SURFER_COM_TIMEOUT_SECONDS = 30.0
+
+#: Executable name used to locate/terminate only the Surfer instance we launch.
+SURFER_PROCESS_NAME = "surfer.exe"
 
 STAGE_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ("Sanitized", "Finite-value sanitized input grid (Surfer no-data sentinel)."),
@@ -78,10 +98,10 @@ def _surfer_com_registered() -> bool:
 def _read_input(path: Path) -> tuple[np.ndarray, np.ndarray, rasterio.Affine, rasterio.crs.CRS]:
     try:
         with rasterio.open(path) as dataset:
-            if dataset.count != 1:
-                raise RunnerError(
-                    "The runner input must be a single-band GeoTIFF.", 422
-                )
+            # Multi-band inputs are normalised to a single-band temporary
+            # GeoTIFF by runner_common.ensure_single_band_input() before the
+            # runner starts, so band 1 is simply read here and multi-band
+            # files are never rejected.
             values = dataset.read(1, masked=True).filled(np.nan).astype(np.float64)
             valid = np.isfinite(values)
             if not np.any(valid):
@@ -208,7 +228,9 @@ def run_surfer_hidden(grid_paths: list[Path], project_path: Path) -> dict[str, A
 def execute(job: dict[str, Any]) -> dict[str, Any]:
     job_dir = runner_common.job_directory(str(job["job_id"]))
     job_dir.mkdir(parents=True, exist_ok=True)
-    source = runner_common.input_path(job)
+    source = runner_common.ensure_single_band_input(
+        runner_common.input_path(job), job_dir
+    )
     values, valid, transform, crs = _read_input(source)
 
     dx = abs(float(transform.a)) or 1.0
@@ -262,6 +284,15 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
         candidate["y"] = transform.f + (candidate["row"] + 0.5) * dy
 
     com_result = run_surfer_hidden(grid_paths, job_dir / "subsurface-stages.srf")
+    if com_result.get("attempted") and not com_result.get("ok"):
+        # Surfer was registered and the hidden COM session was genuinely
+        # attempted but failed (or hit the hard timeout): fail the job
+        # immediately with the real error message instead of leaving it
+        # 'running' or silently degrading.
+        raise RunnerError(
+            str(com_result.get("detail") or "Surfer COM automation failed."),
+            500,
+        )
 
     report = build_report(
         engine="surfer",

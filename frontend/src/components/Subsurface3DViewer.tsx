@@ -124,6 +124,8 @@ interface GridData {
 interface LoadedRasters {
   grid: GridData;
   utmDefinition: string;
+  /** Normalized raster drape texture (row 0 = north = texture v=0). */
+  dataTexture: THREE.DataTexture;
 }
 
 /** Earth-surface sanity bounds for Copernicus GLO-30-style DEM values;
@@ -307,7 +309,52 @@ async function loadGridData(
     grid.worldZ[node] = -(grid.utmY[node] - centreY) * horizontalScale;
   }
 
-  return { grid, utmDefinition };
+  // Drape texture: the raw analysis GeoTIFF / runner stage raster normalized
+  // to 0..1 over its valid value range, resampled to at most 512 px per side.
+  // DataTexture rows are unflipped, so raster row 0 (north, top) maps to
+  // texture v=0 exactly like the grid UVs built in makeLayerGeometry.
+  const textureStride = Math.max(
+    1,
+    Math.ceil(Math.max(rasterWidth, rasterHeight) / 512),
+  );
+  const textureWidth = Math.max(1, Math.ceil(rasterWidth / textureStride));
+  const textureHeight = Math.max(1, Math.ceil(rasterHeight / textureStride));
+  const textureData = new Uint8Array(textureWidth * textureHeight * 4);
+  const textureRange = anomalyHigh > anomalyLow ? anomalyHigh - anomalyLow : 1;
+  for (let textureRow = 0; textureRow < textureHeight; textureRow += 1) {
+    const sourceRow = Math.min(rasterHeight - 1, textureRow * textureStride);
+    for (
+      let textureColumn = 0;
+      textureColumn < textureWidth;
+      textureColumn += 1
+    ) {
+      const sourceColumn = Math.min(
+        rasterWidth - 1,
+        textureColumn * textureStride,
+      );
+      const value = Number(values[sourceRow * rasterWidth + sourceColumn]);
+      const offset = (textureRow * textureWidth + textureColumn) * 4;
+      if (Number.isFinite(value) && Number.isFinite(anomalyLow)) {
+        const normalized = Math.min(
+          1,
+          Math.max(0, (value - anomalyLow) / textureRange),
+        );
+        textureData[offset] = Math.round(normalized * 255);
+        textureData[offset + 3] = 255;
+      }
+    }
+  }
+  const dataTexture = new THREE.DataTexture(
+    textureData,
+    textureWidth,
+    textureHeight,
+    THREE.RGBAFormat,
+  );
+  dataTexture.magFilter = THREE.LinearFilter;
+  dataTexture.minFilter = THREE.LinearFilter;
+  dataTexture.needsUpdate = true;
+
+  return { grid, utmDefinition, dataTexture };
 }
 
 const LAYER_VERTEX_SHADER = /* glsl */ `
@@ -316,28 +363,48 @@ attribute float aAlpha;
 varying vec3 vColor;
 varying float vAlpha;
 varying vec3 vNormalWorld;
+varying vec3 vWorldPos;
+varying vec2 vUv;
 void main() {
   vColor = aColor;
   vAlpha = aAlpha;
   vNormalWorld = normalize(mat3(modelMatrix) * normal);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+  vWorldPos = worldPosition.xyz;
+  vUv = uv;
+  gl_Position = projectionMatrix * viewMatrix * worldPosition;
 }
 `;
 
 const LAYER_FRAGMENT_SHADER = /* glsl */ `
 uniform float uOpacity;
+uniform sampler2D uDataTex;
+uniform sampler2D uLutTex;
+uniform float uUseTexture;
 varying vec3 vColor;
 varying float vAlpha;
 varying vec3 vNormalWorld;
+varying vec3 vWorldPos;
+varying vec2 vUv;
 void main() {
   if (vAlpha < 0.02) discard;
-  float normalLength = length(vNormalWorld);
-  vec3 normalDirection = normalLength > 1e-5
-    ? vNormalWorld / normalLength
-    : vec3(0.0, 1.0, 0.0);
+  vec3 normalDirection = normalize(vNormalWorld);
+  // Realistic directional sun light.
   vec3 lightDirection = normalize(vec3(0.45, 0.85, 0.35));
   float diffuse = max(dot(normalDirection, lightDirection), 0.0);
-  vec3 color = vColor * (0.38 + 0.72 * diffuse);
+  // Hemisphere sky/ground ambient bounce for believable relief shading.
+  float hemisphereMix = 0.5 + 0.5 * normalDirection.y;
+  vec3 ambient = mix(vec3(0.17, 0.14, 0.11), vec3(0.42, 0.50, 0.62), hemisphereMix);
+  // Soft Blinn-Phong sheen so elevation relief reads clearly.
+  vec3 viewDirection = normalize(cameraPosition - vWorldPos);
+  vec3 halfDirection = normalize(lightDirection + viewDirection);
+  float specular = pow(max(dot(normalDirection, halfDirection), 0.0), 32.0) * 0.16;
+  // Raster texture drape: normalized stage/GeoTIFF values through the
+  // active colormap LUT, blended with the vertex colormap when disabled.
+  float dataValue = texture2D(uDataTex, vUv).r;
+  vec3 textureColor = texture2D(uLutTex, vec2(dataValue, 0.5)).rgb;
+  vec3 baseColor = mix(vColor, textureColor, uUseTexture);
+  vec3 color = baseColor * (ambient + 0.85 * diffuse) + vec3(specular);
   gl_FragColor = vec4(color, vAlpha * uOpacity);
 }
 `;
@@ -351,6 +418,10 @@ interface ViewerScene {
   subsurfaceGeometry: THREE.BufferGeometry;
   surfaceMaterial: THREE.ShaderMaterial;
   subsurfaceMaterial: THREE.ShaderMaterial;
+  surfaceMesh: THREE.Mesh;
+  subsurfaceMesh: THREE.Mesh;
+  dataTexture: THREE.DataTexture;
+  lutTexture: THREE.DataTexture;
   marker: THREE.Mesh;
   markerGeometry: THREE.SphereGeometry;
   markerMaterial: THREE.MeshBasicMaterial;
@@ -372,31 +443,40 @@ function makeLayerGeometry(grid: GridData): {
   geometry: THREE.BufferGeometry;
   vertexNode: Int32Array;
 } {
-  const cellsPerSide = grid.nodesPerSide - 1;
-  const vertexCount = cellsPerSide * cellsPerSide * 6;
-  const vertexNode = new Int32Array(vertexCount);
-  const positions = new Float32Array(vertexCount * 3);
-  const colors = new Float32Array(vertexCount * 3);
-  const alphas = new Float32Array(vertexCount);
+  const nodeCount = grid.nodesPerSide * grid.nodesPerSide;
+  const positions = new Float32Array(nodeCount * 3);
+  const colors = new Float32Array(nodeCount * 3);
+  const alphas = new Float32Array(nodeCount);
+  const uvs = new Float32Array(nodeCount * 2);
 
-  let vertex = 0;
+  for (let node = 0; node < nodeCount; node += 1) {
+    positions[node * 3] = grid.worldX[node];
+    positions[node * 3 + 1] = 0;
+    positions[node * 3 + 2] = grid.worldZ[node];
+    const row = Math.floor(node / grid.nodesPerSide);
+    const column = node % grid.nodesPerSide;
+    // Raster UV: row 0 (north, raster top) → v=0 matches the unflipped
+    // DataTexture rows produced in loadGridData.
+    uvs[node * 2] = column / (grid.nodesPerSide - 1);
+    uvs[node * 2 + 1] = row / (grid.nodesPerSide - 1);
+  }
+
+  const cellsPerSide = grid.nodesPerSide - 1;
+  const indices = new Uint32Array(cellsPerSide * cellsPerSide * 6);
+  let index = 0;
   for (let row = 0; row < cellsPerSide; row += 1) {
     for (let column = 0; column < cellsPerSide; column += 1) {
       const northWest = row * grid.nodesPerSide + column;
       const northEast = northWest + 1;
       const southWest = northWest + grid.nodesPerSide;
       const southEast = southWest + 1;
-      const triangleNodes = [
-        northWest, southWest, northEast,
-        northEast, southWest, southEast,
-      ];
-      for (const node of triangleNodes) {
-        vertexNode[vertex] = node;
-        positions[vertex * 3] = grid.worldX[node];
-        positions[vertex * 3 + 1] = 0;
-        positions[vertex * 3 + 2] = grid.worldZ[node];
-        vertex += 1;
-      }
+      indices[index] = northWest;
+      indices[index + 1] = southWest;
+      indices[index + 2] = northEast;
+      indices[index + 3] = northEast;
+      indices[index + 4] = southWest;
+      indices[index + 5] = southEast;
+      index += 6;
     }
   }
 
@@ -404,7 +484,17 @@ function makeLayerGeometry(grid: GridData): {
   geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 3));
   geometry.setAttribute("aAlpha", new THREE.BufferAttribute(alphas, 1));
+  geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  // Indexed topology → computeVertexNormals averages the shared corners,
+  // giving smooth per-vertex normals across the relief instead of flat
+  // per-facet shading.
   geometry.computeVertexNormals();
+
+  const vertexNode = new Int32Array(nodeCount);
+  for (let node = 0; node < nodeCount; node += 1) {
+    vertexNode[node] = node;
+  }
   return { geometry, vertexNode };
 }
 
@@ -417,6 +507,8 @@ function disposeScene(viewer: ViewerScene | null): void {
   viewer.subsurfaceGeometry.dispose();
   viewer.surfaceMaterial.dispose();
   viewer.subsurfaceMaterial.dispose();
+  viewer.dataTexture.dispose();
+  viewer.lutTexture.dispose();
   viewer.markerGeometry.dispose();
   viewer.markerMaterial.dispose();
   viewer.renderer.dispose();
@@ -440,7 +532,11 @@ export default function Subsurface3DViewer({
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorMessage, setErrorMessage] = useState("");
-  const [surfaceOpacityPct, setSurfaceOpacityPct] = useState(35);
+  const [surfaceOpacityPct, setSurfaceOpacityPct] = useState(60);
+  const [anomalyOpacityPct, setAnomalyOpacityPct] = useState(100);
+  const [showSurface, setShowSurface] = useState(true);
+  const [showAnomaly, setShowAnomaly] = useState(true);
+  const [textureDrape, setTextureDrape] = useState(true);
   const [threshold, setThreshold] = useState(1);
   const [exaggeration, setExaggeration] = useState(3);
   const [colormap, setColormap] = useState<SubsurfaceColormap>("viridis");
@@ -453,6 +549,10 @@ export default function Subsurface3DViewer({
   const thresholdRef = useRef(threshold);
   const colormapRef = useRef(colormap);
   const surfaceOpacityRef = useRef(surfaceOpacityPct);
+  const anomalyOpacityRef = useRef(anomalyOpacityPct);
+  const showSurfaceRef = useRef(showSurface);
+  const showAnomalyRef = useRef(showAnomaly);
+  const textureDrapeRef = useRef(textureDrape);
 
   const applyVerticalScale = useCallback((value: number) => {
     const viewer = sceneRef.current;
@@ -543,6 +643,16 @@ export default function Subsurface3DViewer({
     }
     viewer.colorSurface.needsUpdate = true;
     viewer.colorSubsurface.needsUpdate = true;
+    // Refresh the 256×1 colormap LUT texture used by the shader's texture
+    // drape so both rendering paths always share the same active colormap.
+    const lutData = (viewer.lutTexture.image as { data: Uint8Array }).data;
+    for (let lutIndex = 0; lutIndex < 256; lutIndex += 1) {
+      lutData[lutIndex * 4] = lut[lutIndex * 3];
+      lutData[lutIndex * 4 + 1] = lut[lutIndex * 3 + 1];
+      lutData[lutIndex * 4 + 2] = lut[lutIndex * 3 + 2];
+      lutData[lutIndex * 4 + 3] = 255;
+    }
+    viewer.lutTexture.needsUpdate = true;
   }, []);
 
   const applySurfaceOpacity = useCallback((percent: number) => {
@@ -551,6 +661,36 @@ export default function Subsurface3DViewer({
       return;
     }
     viewer.surfaceMaterial.uniforms.uOpacity.value = percent / 100;
+  }, []);
+
+  const applyAnomalyOpacity = useCallback((percent: number) => {
+    const viewer = sceneRef.current;
+    if (!viewer) {
+      return;
+    }
+    viewer.subsurfaceMaterial.uniforms.uOpacity.value = percent / 100;
+  }, []);
+
+  const applyLayerVisibility = useCallback(
+    (surfaceVisible: boolean, anomalyVisible: boolean) => {
+      const viewer = sceneRef.current;
+      if (!viewer) {
+        return;
+      }
+      viewer.surfaceMesh.visible = surfaceVisible;
+      viewer.subsurfaceMesh.visible = anomalyVisible;
+    },
+    [],
+  );
+
+  const applyTextureDrape = useCallback((enabled: boolean) => {
+    const viewer = sceneRef.current;
+    if (!viewer) {
+      return;
+    }
+    const value = enabled ? 1 : 0;
+    viewer.surfaceMaterial.uniforms.uUseTexture.value = value;
+    viewer.subsurfaceMaterial.uniforms.uUseTexture.value = value;
   }, []);
 
   const applyPreset = useCallback((preset: "top" | "side" | "isometric") => {
@@ -597,6 +737,22 @@ export default function Subsurface3DViewer({
   }, [surfaceOpacityPct, applySurfaceOpacity]);
 
   useEffect(() => {
+    anomalyOpacityRef.current = anomalyOpacityPct;
+    applyAnomalyOpacity(anomalyOpacityPct);
+  }, [anomalyOpacityPct, applyAnomalyOpacity]);
+
+  useEffect(() => {
+    showSurfaceRef.current = showSurface;
+    showAnomalyRef.current = showAnomaly;
+    applyLayerVisibility(showSurface, showAnomaly);
+  }, [showSurface, showAnomaly, applyLayerVisibility]);
+
+  useEffect(() => {
+    textureDrapeRef.current = textureDrape;
+    applyTextureDrape(textureDrape);
+  }, [textureDrape, applyTextureDrape]);
+
+  useEffect(() => {
     let cancelled = false;
     let animationFrame = 0;
     let resizeObserver: ResizeObserver | null = null;
@@ -612,7 +768,7 @@ export default function Subsurface3DViewer({
       if (!container) {
         return;
       }
-      const { grid, utmDefinition } = await loadGridData(
+      const { grid, utmDefinition, dataTexture } = await loadGridData(
         analysisBlob ?? null,
         stageRaster ?? null,
         crs,
@@ -645,10 +801,27 @@ export default function Subsurface3DViewer({
       const surfaceLayer = makeLayerGeometry(grid);
       const subsurfaceLayer = makeLayerGeometry(grid);
 
+      // 256×1 colormap LUT texture; filled by applyColormap on every change
+      // so the shader's texture drape always matches the active colormap.
+      const lutTexture = new THREE.DataTexture(
+        new Uint8Array(256 * 4),
+        256,
+        1,
+        THREE.RGBAFormat,
+      );
+      lutTexture.magFilter = THREE.LinearFilter;
+      lutTexture.minFilter = THREE.LinearFilter;
+      lutTexture.needsUpdate = true;
+
       const surfaceMaterial = new THREE.ShaderMaterial({
         vertexShader: LAYER_VERTEX_SHADER,
         fragmentShader: LAYER_FRAGMENT_SHADER,
-        uniforms: { uOpacity: { value: 0.35 } },
+        uniforms: {
+          uOpacity: { value: 0.6 },
+          uDataTex: { value: dataTexture },
+          uLutTex: { value: lutTexture },
+          uUseTexture: { value: 1 },
+        },
         transparent: true,
         depthWrite: false,
         side: THREE.DoubleSide,
@@ -656,7 +829,12 @@ export default function Subsurface3DViewer({
       const subsurfaceMaterial = new THREE.ShaderMaterial({
         vertexShader: LAYER_VERTEX_SHADER,
         fragmentShader: LAYER_FRAGMENT_SHADER,
-        uniforms: { uOpacity: { value: 1 } },
+        uniforms: {
+          uOpacity: { value: 1 },
+          uDataTex: { value: dataTexture },
+          uLutTex: { value: lutTexture },
+          uUseTexture: { value: 1 },
+        },
         transparent: true,
         depthWrite: true,
         side: THREE.DoubleSide,
@@ -696,6 +874,10 @@ export default function Subsurface3DViewer({
         subsurfaceGeometry: subsurfaceLayer.geometry,
         surfaceMaterial,
         subsurfaceMaterial,
+        surfaceMesh,
+        subsurfaceMesh,
+        dataTexture,
+        lutTexture,
         marker,
         markerGeometry,
         markerMaterial,
@@ -730,6 +912,9 @@ export default function Subsurface3DViewer({
       applyThreshold(thresholdRef.current);
       applyColormap(colormapRef.current);
       applySurfaceOpacity(surfaceOpacityRef.current);
+      applyAnomalyOpacity(anomalyOpacityRef.current);
+      applyLayerVisibility(showSurfaceRef.current, showAnomalyRef.current);
+      applyTextureDrape(textureDrapeRef.current);
 
       const raycaster = new THREE.Raycaster();
       const pointer = new THREE.Vector2();
@@ -766,6 +951,9 @@ export default function Subsurface3DViewer({
           false,
         );
         for (const intersection of intersections) {
+          if (!intersection.object.visible) {
+            continue;
+          }
           const face = intersection.face;
           if (!face) {
             continue;
@@ -890,6 +1078,9 @@ export default function Subsurface3DViewer({
     elevationGrid,
     units,
     applySurfaceOpacity,
+    applyAnomalyOpacity,
+    applyLayerVisibility,
+    applyTextureDrape,
     applyThreshold,
     applyColormap,
     applyVerticalScale,
@@ -913,6 +1104,44 @@ export default function Subsurface3DViewer({
             value={surfaceOpacityPct}
             onChange={(event) => setSurfaceOpacityPct(Number(event.target.value))}
           />
+        </label>
+        <label className="subsurface3d-slider">
+          <span>
+            شفافية طبقة الشذوذ · Anomaly Opacity{" "}
+            <strong>{anomalyOpacityPct}%</strong>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value={anomalyOpacityPct}
+            onChange={(event) => setAnomalyOpacityPct(Number(event.target.value))}
+          />
+        </label>
+        <label className="subsurface3d-checkbox">
+          <input
+            type="checkbox"
+            checked={showSurface}
+            onChange={(event) => setShowSurface(event.target.checked)}
+          />
+          <span>طبقة التضاريس · Terrain Surface</span>
+        </label>
+        <label className="subsurface3d-checkbox">
+          <input
+            type="checkbox"
+            checked={showAnomaly}
+            onChange={(event) => setShowAnomaly(event.target.checked)}
+          />
+          <span>طبقة الراستر/الشذوذ · Raster Layer</span>
+        </label>
+        <label className="subsurface3d-checkbox">
+          <input
+            type="checkbox"
+            checked={textureDrape}
+            onChange={(event) => setTextureDrape(event.target.checked)}
+          />
+          <span>تعميد نسيج الراستر · Texture Drape</span>
         </label>
         <label className="subsurface3d-slider">
           <span>

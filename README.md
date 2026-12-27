@@ -24,7 +24,8 @@
 │   │   │       ├── __init__.py
 │   │   │       ├── analysis.py
 │   │   │       ├── catalog.py
-│   │   │       └── health.py
+│   │   │       ├── health.py
+│   │   │       └── runners.py
 │   │   ├── core/
 │   │   │   ├── __init__.py
 │   │   │   ├── config.py
@@ -32,8 +33,13 @@
 │   │   ├── processing/
 │   │   │   ├── __init__.py
 │   │   │   ├── archaeo_filters.py
+│   │   │   ├── geophysical_filters.py
 │   │   │   ├── point_inspection.py
 │   │   │   └── raster_pipeline.py
+│   │   ├── runners/
+│   │   │   ├── __init__.py
+│   │   │   ├── bridge_client.py
+│   │   │   └── jobs.py
 │   │   ├── services/
 │   │   │   ├── __init__.py
 │   │   │   ├── commercial_connectors.py
@@ -42,23 +48,34 @@
 │   │   └── main.py
 │   ├── tests/
 │   │   ├── test_archaeo_filters.py
+│   │   ├── test_geophysical_filters.py
 │   │   ├── test_point_inspection.py
-│   │   └── test_raster_pipeline.py
+│   │   ├── test_raster_pipeline.py
+│   │   └── test_runners_routes.py
 │   ├── Dockerfile
 │   ├── requirements-geospatial.txt
 │   └── requirements.txt
 ├── desktop_bridge/
 │   ├── bridge_server.py
+│   ├── qgis_runner.py
+│   ├── runner_common.py
+│   ├── snap_runner.py
+│   ├── surfer_pipeline.py
+│   ├── surfer_runner.py
+│   ├── tests/
+│   │   └── test_runners.py
 │   └── requirements.txt
-├── start-bridge.bat
 ├── docs/
 │   └── data-sources.md
 ├── frontend/
 │   ├── src/
+│   │   ├── components/
+│   │   │   └── Subsurface3DViewer.tsx
 │   │   ├── App.tsx
 │   │   ├── api.ts
 │   │   ├── geoTiffRenderer.ts
 │   │   ├── main.tsx
+│   │   ├── runnerStages.ts
 │   │   └── style.css
 │   ├── public/
 │   │   └── favicon.svg
@@ -68,6 +85,11 @@
 │   ├── package.json
 │   ├── tsconfig.json
 │   └── vite.config.ts
+├── scripts/
+│   └── gsag_experiment.py
+├── start-bridge.bat
+├── start-carthago.bat
+├── stop-carthago.bat
 ├── .env.example
 ├── .gitignore
 └── docker-compose.yml

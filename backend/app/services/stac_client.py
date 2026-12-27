@@ -65,6 +65,10 @@ CATALOGS: dict[str, dict[str, Any]] = {
         # SAR archives: ALOS PALSAR RTC, ALOS-2 PALSAR-2 open ScanSAR, and the
         # provisional NISAR L/S-band geocoded products. CMR STAC collection ids
         # are the CMR short names verified against the live CMR registry.
+        # CMR STAC intermittently answers HTTP 500 on POST /search with
+        # unsupported filter syntax (pystac_client encoding) or broad
+        # datetime/collection parameters, so failures fall back automatically
+        # to the official ASF DAAC Search API (see _search_asf_daac_fallback).
         "url": "https://cmr.earthdata.nasa.gov/stac/ASF",
         "collections": {
             "alos-palsar": "ALOS_PSR_RTC_HIGH",
@@ -83,6 +87,21 @@ CATALOGS: dict[str, dict[str, Any]] = {
         },
         "sign_assets": False,
     },
+}
+
+
+# Official Alaska Satellite Facility (ASF) DAAC Search API endpoint. Used as
+# the automatic fallback for the nasa_asf connector whenever NASA CMR STAC
+# answers HTTP 500 (unsupported filter syntax, broad date/collection
+# parameters) or returns no features for datasets not archived under the ASF
+# CMR provider. Verified live: platform values below are the exact tokens the
+# search/param endpoint accepts; comma separated platform lists are allowed.
+ASF_DAAC_SEARCH_URL = "https://api.daac.asf.alaska.edu/services/search/param"
+ASF_DAAC_PLATFORMS: dict[str, str] = {
+    "alos-palsar": "ALOS",
+    "alos2-palsar2": "ALOS-2",
+    "nisar": "NISAR",
+    "sentinel-1": "Sentinel-1A,Sentinel-1B",
 }
 
 
@@ -232,6 +251,123 @@ def _serialize_item(item: Item) -> dict[str, Any]:
     }
 
 
+def _geometry_bbox(geometry: Any) -> list[float] | None:
+    """Compute a [west, south, east, north] bbox from GeoJSON coordinates.
+    The ASF DAAC geojson features carry no top-level bbox, so it is derived
+    from the scene footprint to keep the serialized item shape identical to
+    the pystac-based serialization."""
+    if not isinstance(geometry, dict):
+        return None
+    coordinates = geometry.get("coordinates")
+    if not coordinates:
+        return None
+    try:
+        if geometry.get("type") == "Polygon":
+            points = coordinates[0]
+        elif geometry.get("type") == "MultiPolygon":
+            points = [point for polygon in coordinates for point in polygon[0]]
+        else:
+            return None
+        longitudes = [float(point[0]) for point in points]
+        latitudes = [float(point[1]) for point in points]
+    except (TypeError, ValueError, IndexError):
+        return None
+    return [min(longitudes), min(latitudes), max(longitudes), max(latitudes)]
+
+
+def _serialize_asf_feature(feature: dict[str, Any], dataset: str) -> dict[str, Any]:
+    """Convert one ASF DAAC Search geojson feature into the item shape
+    produced by _serialize_item so API consumers see a stable structure."""
+    properties = feature.get("properties") or {}
+    geometry = feature.get("geometry")
+    scene_id = (
+        properties.get("sceneName")
+        or properties.get("fileName")
+        or f"{dataset}-asf-scene"
+    )
+    assets: dict[str, Any] = {}
+    data_url = properties.get("url")
+    if isinstance(data_url, str) and data_url:
+        assets["data"] = {
+            "href": data_url,
+            "type": "application/x-zip-compressed",
+            "title": f"{scene_id} product archive (ASF DAAC)",
+            "roles": ["data"],
+            "is_cog": False,
+            "band_metadata": None,
+        }
+    return {
+        "id": scene_id,
+        "collection": properties.get("platform") or dataset,
+        "datetime": properties.get("startTime"),
+        "geometry": geometry,
+        "bbox": _geometry_bbox(geometry),
+        "metadata": properties,
+        "assets": assets,
+        "cog_urls": {},
+    }
+
+
+def _search_asf_daac_fallback(
+    *,
+    dataset: str,
+    bbox: list[float] | None,
+    geometry: dict[str, Any] | None,
+    start_date: date,
+    end_date: date,
+    limit: int,
+) -> dict[str, Any]:
+    """Automatic fallback for the nasa_asf connector.
+
+    NASA CMR STAC (https://cmr.earthdata.nasa.gov/stac/ASF) intermittently
+    answers HTTP 500 on POST /search — unsupported filter syntax from the
+    pystac_client encoding, broad datetime ranges, or collection ids that are
+    not archived under the ASF provider (e.g. 'sentinel-1', which silently
+    returns zero features). The official Alaska Satellite Facility Search API
+    (https://api.daac.asf.alaska.edu/services/search/param?output=geojson)
+    answers these queries reliably, so real ALOS / NISAR / SENTINEL-1 scenes
+    are returned instead of an HTTP 500 upstream error.
+    """
+    platform = ASF_DAAC_PLATFORMS.get(dataset)
+    params: dict[str, Any] = {
+        "output": "geojson",
+        "maxResults": limit,
+        "start": f"{start_date.isoformat()}T00:00:00",
+        "end": f"{end_date.isoformat()}T23:59:59",
+    }
+    if platform:
+        params["platform"] = platform
+    # The ASF DAAC Search API only accepts a bounding box: 'polygon' and
+    # 'wkt' parameters are rejected with HTTP 400 ("not a valid search
+    # option"), verified live. For GeoJSON geometry input the geometry
+    # envelope is used instead, which is a superset of the requested area.
+    spatial_bbox = bbox if bbox is not None else _geometry_bbox(geometry)
+    if spatial_bbox is not None:
+        params["bbox"] = ",".join(f"{value:.6f}" for value in spatial_bbox)
+    try:
+        response = requests.get(ASF_DAAC_SEARCH_URL, params=params, timeout=(5, 60))
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        response = getattr(exc, "response", None)
+        raise CatalogUpstreamError(
+            "nasa_asf", response.status_code if response is not None else None
+        ) from exc
+    features = payload.get("features") if isinstance(payload, dict) else None
+    serialized_items = [
+        _serialize_asf_feature(feature, dataset)
+        for feature in (features or [])[:limit]
+    ]
+    return {
+        "catalog": "nasa_asf",
+        "catalog_url": ASF_DAAC_SEARCH_URL,
+        "collection": platform or dataset,
+        "dataset": dataset,
+        "number_returned": len(serialized_items),
+        "items": serialized_items,
+    }
+
+
 def search_public_catalog(
     *,
     catalog: str,
@@ -274,16 +410,31 @@ def search_public_catalog(
                 )
             for item in items:
                 planetary_computer.sign_inplace(item)
-    except APIError as exc:
-        raise CatalogUpstreamError(
-            catalog, getattr(exc, "status_code", None)
-        ) from exc
-    except requests.RequestException as exc:
-        response = getattr(exc, "response", None)
-        raise CatalogUpstreamError(
-            catalog, response.status_code if response is not None else None
-        ) from exc
-    except (ValueError, KeyError) as exc:
+    except (APIError, requests.RequestException, ValueError, KeyError) as exc:
+        # NASA CMR STAC intermittently answers HTTP 500 for POST /search with
+        # unsupported filter syntax (pystac_client encoding), broad
+        # datetime/collection parameters, or collection ids that are not
+        # archived under the ASF provider. Fall back automatically to the
+        # official ASF DAAC Search API so nasa_asf searches for ALOS, NISAR,
+        # and SENTINEL-1 return real scenes instead of an upstream error.
+        if catalog == "nasa_asf":
+            return _search_asf_daac_fallback(
+                dataset=dataset,
+                bbox=bbox,
+                geometry=geometry,
+                start_date=start_date,
+                end_date=end_date,
+                limit=limit,
+            )
+        if isinstance(exc, APIError):
+            raise CatalogUpstreamError(
+                catalog, getattr(exc, "status_code", None)
+            ) from exc
+        if isinstance(exc, requests.RequestException):
+            response = getattr(exc, "response", None)
+            raise CatalogUpstreamError(
+                catalog, response.status_code if response is not None else None
+            ) from exc
         raise CatalogUpstreamError(catalog) from exc
 
     serialized_items = [_serialize_item(item) for item in items]

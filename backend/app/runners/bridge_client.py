@@ -14,10 +14,18 @@ LOCAL_FALLBACK_URLS: tuple[str, ...] = ("http://127.0.0.1:8765",)
 class DesktopBridgeError(Exception):
     """Bridge unavailability or bridge-reported failure."""
 
-    def __init__(self, message: str, status_code: int = 502) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        connection_failed: bool = False,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        #: True only when the request never reached the bridge (connect-level
+        #: failure), so the coordinator may safely re-arm the execute gate.
+        self.connection_failed = connection_failed
 
 
 class DesktopBridgeClient:
@@ -78,9 +86,27 @@ class DesktopBridgeClient:
                             else {}
                         ),
                     )
+            except httpx.ConnectTimeout:
+                last_error = DesktopBridgeError(
+                    f"The Windows desktop bridge at {base_url} did not accept "
+                    "the connection in time.",
+                    504,
+                    connection_failed=True,
+                )
+                continue
+            except httpx.ConnectError:
+                last_error = DesktopBridgeError(
+                    f"Could not reach the Windows desktop bridge at {base_url}. "
+                    "Start desktop_bridge with start-bridge.bat.",
+                    502,
+                    connection_failed=True,
+                )
+                continue
             except httpx.TimeoutException:
                 last_error = DesktopBridgeError(
-                    f"The Windows desktop bridge at {base_url} timed out.", 504
+                    f"The Windows desktop bridge at {base_url} timed out while "
+                    "it may still be executing the job.",
+                    504,
                 )
                 continue
             except httpx.RequestError:
@@ -88,6 +114,7 @@ class DesktopBridgeClient:
                     f"Could not reach the Windows desktop bridge at {base_url}. "
                     "Start desktop_bridge with start-bridge.bat.",
                     502,
+                    connection_failed=True,
                 )
                 continue
 

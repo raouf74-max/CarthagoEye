@@ -11,10 +11,11 @@ import type { RunnerEngine, RunnerExecuteResponse } from "./api";
  *
  * - Surfer stages are an exact numerical port of `desktop_bridge/surfer_runner.py`
  *   + `runner_common.py` (moving-average background, 1VD, tilt, robust-z spikes).
- * - SNAP previews the LinearToFromdB conversion and the documented residual /
- *   robust-z spike stages; the Frost Speckle filter itself only runs inside
- *   gpt.exe on the Windows host, so the preview is explicitly labelled.
- * - QGIS previews a Gaussian high-pass approximation of native:highpass plus
+ * - SNAP previews the BandMaths dB conversion (10·log10) and the documented
+ *   residual / robust-z spike stages; the Lee Speckle filter itself only
+ *   runs inside gpt.exe on the Windows host, so the preview is explicitly
+ *   labelled.
+ * - QGIS previews a Gaussian high-pass approximation of the TPI anomaly plus
  *   the exact robust-z spike isolation; the official outputs stay in the
  *   runner workspaces.
  *
@@ -112,9 +113,9 @@ export const RUNNER_ENGINE_INFO: Record<RunnerEngine, RunnerEngineInfo> = {
   snap: {
     engine: "snap",
     title: "تحليل راداري صامت · ESA SNAP",
-    nameAr: "ESA SNAP 14 — سلسلة gpt.exe صامتة (-nosnapshot، بدون نافذة)",
+    nameAr: "ESA SNAP 14 — سلسلة gpt.exe صامتة (ملف graph، بدون نافذة)",
     pipeline: [
-      "Read (GeoTIFF) ← Speckle-Filter (Frost 5×1، نافذة 5) ← LinearToFromdB ← Write (GeoTIFF dB).",
+      "Read (GeoTIFF) ← Speckle-Filter (Lee 5×5) ← BandMaths (10·log₁₀) ← Write (GeoTIFF dB).",
       "متبقي Residual: إزالة الخلفية الإقليمية (متوسط متحرك 21×21) على مخرج dB لعزل الشذوذ تحت السطح.",
       "البصمة المعدنية Metallic Spike: عزل قمم الموصلية العالية (robust z > 3) كملف GeoTIFF مستقل.",
       "الإخراج: snap-dB.tif + metallic-spikes.tif + تقرير JSON/HTML مستقل.",
@@ -125,9 +126,9 @@ export const RUNNER_ENGINE_INFO: Record<RunnerEngine, RunnerEngineInfo> = {
   qgis: {
     engine: "qgis",
     title: "تحليل شبكي صامت · QGIS",
-    nameAr: "QGIS 3.44 LTR — qgis_process run native:highpass (بدون نافذة)",
+    nameAr: "QGIS 3.44 LTR — qgis_process run gdal:tpitopographicpositionindex (بدون نافذة)",
     pipeline: [
-      "native:highpass (مرشح Gaussian عالي التمرير، RADIUS=10، THRESHOLD=2.0) لعزل الشذوذ المحلي تحت السطح.",
+      "gdal:tpitopographicpositionindex (Topographic Position Index) لعزل الشذوذ المحلي تحت السطح.",
       "البصمة المعدنية Metallic Spike: عزل قمم الموصلية العالية (robust z > 3) كملف GeoTIFF مستقل.",
       "الإخراج: subsurface-local-anomaly.tif + metallic-spikes.tif + تقرير JSON/HTML مستقل.",
     ],
@@ -586,7 +587,7 @@ export function computeSurferStages(
 }
 
 const SNAP_PREVIEW_NOTE =
-  "معاينة حاسوبية من الراستر الحقيقي نفسه: تحويل LinearToFromdB (10·log₁₀) ثم متبقي 21×21 وبصمات robust z > 3؛ مرشح Speckle Frost يُطبّق فقط داخل gpt.exe على جهاز Windows ولا يُحاكى هنا.";
+  "معاينة حاسوبية من الراستر الحقيقي نفسه: تحويل BandMaths إلى ديسيبل (10·log₁₀) ثم متبقي 21×21 وبصمات robust z > 3؛ مرشح Speckle Lee يُطبّق فقط داخل gpt.exe على جهاز Windows ولا يُحاكى هنا.";
 
 /** SNAP dB conversion + documented residual / spike stages (preview). */
 export function computeSnapStages(raster: RunnerRasterRead): RunnerStageLayer[] {
@@ -620,7 +621,7 @@ export function computeSnapStages(raster: RunnerRasterRead): RunnerStageLayer[] 
   return [
     {
       key: "snap-db",
-      label: "مخرج dB · LinearToFromdB",
+      label: "مخرج dB · BandMaths",
       stageName: "SNAP dB",
       description:
         "تحويل القدرة الخطية إلى ديسيبل (10·log₁₀) كما في سلسلة gpt.exe الصامتة.",
@@ -713,7 +714,7 @@ function gaussianSmooth(
 }
 
 const QGIS_PREVIEW_NOTE =
-  "معاينة حاسوبية تقريبية من الراستر الحقيقي نفسه (high-pass Gaussian بنصف قطر 10) مع عزل robust z > 3؛ المخرجات الرسمية من qgis_process native:highpass تُحفظ في مجلد المشغّلات على جهاز Windows.";
+  "معاينة حاسوبية تقريبية من الراستر الحقيقي نفسه (high-pass Gaussian بنصف قطر 10) مع عزل robust z > 3؛ المخرجات الرسمية من qgis_process gdal:tpitopographicpositionindex تُحفظ في مجلد المشغّلات على جهاز Windows.";
 
 /** QGIS high-pass approximation + exact robust-z spike isolation (preview). */
 export function computeQgisStages(

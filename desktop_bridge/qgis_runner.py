@@ -5,15 +5,17 @@ from __future__ import annotations
 `qgis_process` is a console tool, so it is already headless; it is launched
 additionally with ``CREATE_NO_WINDOW`` and no shell. The runner performs:
 
-1. Subsurface local anomaly isolation via the QGIS ``native:highpass``
-   algorithm (Gaussian high-pass filter) through a silent
-   ``qgis_process run`` invocation.
-2. Metallic spike isolation on the high-pass output: robust z-score
+1. Subsurface local anomaly isolation via the built-in Topographic
+   Position Index algorithm (``gdal:tpitopographicpositionindex``) through
+   a silent ``qgis_process run`` invocation.
+2. Metallic spike isolation on the TPI output: robust z-score
    thresholding extracts the sharp positive local anomalies characteristic
    of high-conductivity metallic targets, written as a standalone GeoTIFF.
 
 A standalone JSON + HTML report is always produced. Override the executable
-with ``QGIS_PROCESS_EXE`` (default ``C:\\Program Files\\QGIS 3.44\\bin\\qgis_process.exe``).
+with ``QGIS_PROCESS_EXE`` (the OSGeo4W ``qgis_process-qgis-ltr.bat`` /
+``qgis_process.bat`` wrapper or the raw ``qgis_process.exe``; default
+``C:\\Program Files\\QGIS 3.44\\bin\\qgis_process-qgis-ltr.bat``).
 """
 
 import logging
@@ -29,12 +31,35 @@ from runner_common import RunnerError, array_statistics, build_report, run_silen
 
 LOG = logging.getLogger("carthagoeye-bridge.qgis_runner")
 
-DEFAULT_QGIS_RELATIVE = Path(r"C:\Program Files\QGIS 3.44\bin\qgis_process.exe")
+DEFAULT_QGIS_RELATIVE = Path(
+    r"C:\Program Files\QGIS 3.44\bin\qgis_process-qgis-ltr.bat"
+)
 QGIS_PROCESS_TIMEOUT_SECONDS = 1800.0
-QGIS_FILENAMES = frozenset({"qgis_process.exe"})
+#: qgis_process ships as the raw ``qgis_process.exe`` plus OSGeo4W ``.bat``
+#: wrappers (``qgis_process-qgis-ltr.bat`` / ``qgis_process.bat``) that set
+#: up the DLL and Python environment before launching it. On standard
+#: OSGeo4W installs only the wrapper runs standalone, so every launcher
+#: name is accepted here — the LTR wrapper is preferred when present.
+QGIS_LAUNCHER_PREFERENCE: tuple[str, ...] = (
+    "qgis_process-qgis-ltr.bat",
+    "qgis_process.bat",
+    "qgis_process.exe",
+)
+QGIS_FILENAMES = frozenset(
+    {
+        "qgis_process.exe",
+        "qgis_process.bat",
+        "qgis_process-qgis-ltr.bat",
+    }
+)
 SPIKE_TIF_NODATA = -9999.0
-HIGHPASS_RADIUS = 10
-HIGHPASS_THRESHOLD = 2.0
+#: Built-in Topographic Position Index algorithm shipped with the QGIS 3.44
+#: GDAL provider. The exact id and parameter names (INPUT, BAND, OUTPUT)
+#: were verified on the host with ``qgis_process help
+#: gdal:tpitopographicpositionindex``; ``native:highpass`` does not exist
+#: in QGIS 3.44 ("Algorithm native:highpass not found!").
+TPI_ALGORITHM = "gdal:tpitopographicpositionindex"
+TPI_BAND = 1
 
 
 def detect() -> dict[str, Any]:
@@ -67,7 +92,8 @@ def _qgis_candidates() -> list[Path]:
                 # Prefer the newest QGIS install; 3.44 LTR is the default.
                 installs = sorted(qgis_root.glob("QGIS *"), reverse=True)
                 for install in installs:
-                    candidates.append(install / "bin" / "qgis_process.exe")
+                    for launcher in QGIS_LAUNCHER_PREFERENCE:
+                        candidates.append(install / "bin" / launcher)
             except OSError:
                 continue
     return candidates
@@ -88,31 +114,31 @@ def _find_qgis_process() -> Path | None:
     return None
 
 
-def build_highpass_command(
+def build_tpi_command(
     qgis_process: Path,
     input_path: Path,
     output_path: Path,
     *,
-    radius: int = HIGHPASS_RADIUS,
-    threshold: float = HIGHPASS_THRESHOLD,
+    band: int = TPI_BAND,
 ) -> list[str]:
-    """Silent ``qgis_process run native:highpass`` invocation.
+    """Silent ``qgis_process run gdal:tpitopographicpositionindex`` invocation.
 
-    qgis_process maps every algorithm parameter (inputs and outputs alike)
-    to ``--<PARAM>`` flags; the native:highpass output parameter is OUTPUT.
+    qgis_process expects every algorithm parameter (inputs and outputs
+    alike) as ``<PARAM>=<value>`` pairs placed after a standalone ``--``
+    separator: ``qgis_process run <algorithm> -- PARAM1=VALUE PARAM2=42``.
+    ``--<PARAM>`` flag pairs are rejected with
+    ``Invalid parameter value INPUT`` and exit code 1. The gdal TPI
+    algorithm exposes INPUT (raster), BAND (integer, default 1) and
+    OUTPUT (destination raster).
     """
     return [
         str(qgis_process),
         "run",
-        "native:highpass",
-        "--INPUT",
-        str(input_path),
-        "--RADIUS",
-        str(radius),
-        "--THRESHOLD",
-        str(threshold),
-        "--OUTPUT",
-        str(output_path),
+        TPI_ALGORITHM,
+        "--",
+        f"INPUT={input_path}",
+        f"BAND={band}",
+        f"OUTPUT={output_path}",
     ]
 
 
@@ -163,32 +189,48 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
     if executable is None:
         raise RunnerError(
             "QGIS qgis_process was not found on this Windows host. Install "
-            "QGIS 3.44 LTR or set QGIS_PROCESS_EXE to the qgis_process.exe path.",
+            "QGIS 3.44 LTR or set QGIS_PROCESS_EXE to the "
+            "qgis_process-qgis-ltr.bat (or qgis_process.bat / "
+            "qgis_process.exe) path.",
             503,
         )
 
     job_dir = runner_common.job_directory(str(job["job_id"]))
     job_dir.mkdir(parents=True, exist_ok=True)
-    source = runner_common.input_path(job)
+    source = runner_common.ensure_single_band_input(
+        runner_common.input_path(job), job_dir
+    )
     anomaly_path = job_dir / "subsurface-local-anomaly.tif"
-    command = build_highpass_command(executable, source, anomaly_path)
-    LOG.info("Running silent QGIS highpass: %s", " ".join(command[1:4]))
+    command = build_tpi_command(executable, source, anomaly_path)
+    LOG.info("Running silent QGIS TPI: %s", " ".join(command[1:4]))
 
+    # Silent qgis_process: CREATE_NO_WINDOW + no shell + no stdin (the .bat
+    # wrapper's cmd.exe chain inherits the windowless, input-less context).
+    # The child is tracked under the job id so the bridge execution-timeout
+    # guard (``_call_with_timeout``) can force-kill the whole process tree
+    # (cmd.exe + qgis_process.exe) when the engine wedges; the job is then
+    # finalized 'failed' with the real reason instead of staying 'running'
+    # forever. The internal timeout below is the last-resort net.
     completed = run_silent(
-        command, cwd=executable.parent, timeout=QGIS_PROCESS_TIMEOUT_SECONDS
+        command,
+        cwd=executable.parent,
+        timeout=QGIS_PROCESS_TIMEOUT_SECONDS,
+        job_id=str(job["job_id"]),
     )
     if completed.returncode != 0 or not anomaly_path.is_file():
         stderr_tail = (completed.stderr or "").strip()[-800:]
+        stdout_tail = (completed.stdout or "").strip()[-400:]
         raise RunnerError(
             f"qgis_process failed with exit code {completed.returncode}. "
-            f"{stderr_tail}",
+            f"{stderr_tail}"
+            + (f" | qgis_process stdout: {stdout_tail}" if stdout_tail else ""),
             500,
         )
 
     anomaly, valid, transform, crs = _read_single_band(anomaly_path)
     if not np.any(valid):
         raise RunnerError(
-            "The QGIS high-pass output contains no valid pixels.", 500
+            "The QGIS TPI output contains no valid pixels.", 500
         )
 
     spike_mask, spike_candidates = runner_common.detect_metallic_spikes(anomaly, valid)
@@ -211,7 +253,7 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
     stages = [
         {
             "name": "Subsurface Local Anomaly",
-            "description": "native:highpass Gaussian high-pass via silent qgis_process run.",
+            "description": "gdal:tpitopographicpositionindex Topographic Position Index via silent qgis_process run.",
             "file": anomaly_path.name,
             "statistics": array_statistics(anomaly, valid),
         },
@@ -232,14 +274,14 @@ def execute(job: dict[str, Any]) -> dict[str, Any]:
         extra={
             "qgis": {
                 "executable": str(executable),
-                "algorithm": "native:highpass",
+                "algorithm": TPI_ALGORITHM,
                 "exit_code": completed.returncode,
             }
         },
         notes=[
             "qgis_process ran headless with CREATE_NO_WINDOW and no shell.",
-            "Subsurface local anomaly = native:highpass Gaussian high-pass filter.",
-            "Metallic spike isolation uses robust z-score > 3 on the high-pass output.",
+            "Subsurface local anomaly = gdal TPI (Topographic Position Index) anomaly filter.",
+            "Metallic spike isolation uses robust z-score > 3 on the TPI output.",
         ],
     )
     report_files = runner_common.write_reports(job_dir, report)

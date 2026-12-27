@@ -83,7 +83,7 @@ export interface CatalogSearchRequest {
   geometry: PolygonGeometry;
   startDate: string;
   endDate: string;
-  cloudCover: number;
+  cloudCover: number | null;
   limit?: number;
 }
 
@@ -384,7 +384,7 @@ const NO_CLOUD_FILTER_PROVIDERS: CatalogProvider[] = [
   "jaxa_conae",
 ];
 
-/** Datasets for which a cloud-cover filter is meaningless (SAR/penetrating). */
+/** Datasets for which a cloud-cover filter is meaningless (SAR/DEM/altimetry). */
 const SAR_SEARCH_DATASETS: SatelliteDataset[] = [
   "sentinel-1",
   "alos-palsar",
@@ -392,6 +392,10 @@ const SAR_SEARCH_DATASETS: SatelliteDataset[] = [
   "nisar",
   "saocom",
   "biomass",
+  "dem",
+  "nasadem",
+  "icesat2",
+  "umbra-sar",
 ];
 
 export async function searchCatalog(
@@ -419,9 +423,9 @@ export async function searchCatalog(
   const cloudFilterApplies =
     !NO_CLOUD_FILTER_PROVIDERS.includes(request.provider) &&
     !(isPublicCatalog && SAR_SEARCH_DATASETS.includes(request.dataset));
-  if (cloudFilterApplies) {
-    body.max_cloud_cover = request.cloudCover;
-  }
+  // Always send the field: null for SAR/DEM datasets so the backend simply
+  // ignores it instead of failing validation.
+  body.max_cloud_cover = cloudFilterApplies ? request.cloudCover : null;
 
   const response = await fetch(apiUrl(path), {
     method: "POST",

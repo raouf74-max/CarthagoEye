@@ -130,13 +130,16 @@ def execute_runner(engine: EngineName, body: ExecuteRequest) -> dict[str, Any]:
     try:
         result = _bridge_client().execute(engine, body.job_id)
     except DesktopBridgeError as exc:
-        if exc.status_code in {502, 503, 504}:
-            # The bridge never received/ran the job; keep the strict gate
-            # intact by returning it to awaiting_permission for a safe retry.
+        if exc.connection_failed:
+            # The request never reached the bridge, so the job was not run:
+            # keep the strict gate intact by returning it to
+            # awaiting_permission for a safe retry.
             _job_store.finalize(
                 body.job_id, STATUS_AWAITING_PERMISSION, error=exc.message
             )
         else:
+            # The bridge may already have claimed and executed the job; a
+            # response-level failure must not re-arm the execute-once gate.
             _job_store.finalize(body.job_id, STATUS_FAILED, error=exc.message)
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 

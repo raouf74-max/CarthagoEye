@@ -12,6 +12,7 @@ JSON + HTML report.
 
 import html
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -21,8 +22,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import rasterio
+
+LOG = logging.getLogger("carthagoeye-bridge.runner_common")
 
 RUNNER_ENGINES: tuple[str, ...] = ("surfer", "snap", "qgis")
+
+#: Filename of the extracted first band for multi-band runner inputs.
+SINGLE_BAND_INPUT_NAME = "input-band1.tif"
 
 STATUS_AWAITING_PERMISSION = "awaiting_permission"
 STATUS_RUNNING = "running"
@@ -31,8 +38,25 @@ STATUS_FAILED = "failed"
 
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 
+#: Maximum decoded runner-grid pixels. The 64 MiB upload cap bounds the
+#: compressed payload; this caps the decoded grid so a highly compressible
+#: GeoTIFF cannot exhaust the hidden engine's memory.
+MAX_RASTER_PIXELS = 16_000_000
+
 #: Windows creation flag that suppresses any console/window for child tools.
 CREATE_NO_WINDOW = 0x08000000
+
+#: A job wedged in 'running' for longer than this is auto-failed by the
+#: stale-job reaper so the strict execute-once gate can never jam the bridge
+#: forever (bridge restart mid-run, hung engine, lost finalize). Override
+#: with RUNNER_STALE_TIMEOUT_SECONDS.
+try:
+    STALE_RUNNING_TIMEOUT_SECONDS = max(
+        5.0,
+        float(os.environ.get("RUNNER_STALE_TIMEOUT_SECONDS", "45") or "45"),
+    )
+except ValueError:
+    STALE_RUNNING_TIMEOUT_SECONDS = 45.0
 
 _JOB_LOCK = threading.Lock()
 
@@ -109,7 +133,14 @@ def create_job(engine: str, payload: bytes | None, analysis_filter: str) -> dict
 
 
 def claim_job(job_id: str, engine: str) -> dict[str, Any]:
-    """Strict ``awaiting_permission`` gate — the only path into execution."""
+    """Strict execute-once gate — the only path into execution.
+
+    The coordinating backend pre-marks the shared job 'running' moments
+    before forwarding ``/execute``. That pre-claim is adopted exactly once
+    through the ``execution_owner`` marker (this bridge is the single
+    execution owner); any duplicate or retried execute still receives 409,
+    so no job can ever run twice.
+    """
     with _JOB_LOCK:
         job = read_job(job_id)
         if job is None:
@@ -118,9 +149,22 @@ def claim_job(job_id: str, engine: str) -> dict[str, Any]:
                 f"/api/v1/runners/{engine}/prepare first.",
                 404,
             )
-        if job.get("status") != STATUS_AWAITING_PERMISSION:
+        status = job.get("status")
+        if status == STATUS_RUNNING and not job.get("execution_owner"):
+            if job.get("engine") != engine:
+                raise RunnerError(
+                    f"Runner job '{job_id}' was prepared for engine "
+                    f"'{job.get('engine')}', not '{engine}'.",
+                    409,
+                )
+            # Adopt the coordinator's fresh pre-claim exactly once.
+            job["execution_owner"] = uuid.uuid4().hex
+            job["execution_claimed_at"] = _utc_now()
+            write_job(job)
+            return job
+        if status != STATUS_AWAITING_PERMISSION:
             raise RunnerError(
-                f"Runner job '{job_id}' is '{job.get('status')}' and can no "
+                f"Runner job '{job_id}' is '{status}' and can no "
                 "longer be executed; only jobs in 'awaiting_permission' "
                 "state may run, and only once.",
                 409,
@@ -132,6 +176,8 @@ def claim_job(job_id: str, engine: str) -> dict[str, Any]:
                 409,
             )
         job["status"] = STATUS_RUNNING
+        job["execution_owner"] = uuid.uuid4().hex
+        job["execution_claimed_at"] = _utc_now()
         write_job(job)
         return job
 
@@ -155,6 +201,83 @@ def finalize_job(
         return job
 
 
+def _parse_utc(value: Any) -> datetime | None:
+    """Parse an ISO-8601 job timestamp into an aware UTC datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def reap_stale_running_jobs(timeout_seconds: float | None = None) -> list[str]:
+    """Auto-fail jobs wedged in 'running' beyond the stale timeout.
+
+    The strict execute-once gate means a job that reached 'running' but
+    whose bridge thread died (restart mid-run, hung engine, lost finalize)
+    would stay 'running' forever and keep answering 409. The reaper converts
+    such stale jobs to 'failed' with an explicit reason so the workspaces
+    can never jam the bridge. Safe to call from any thread: per-job
+    finalization takes the job lock itself, never across the scan.
+    """
+    limit = (
+        STALE_RUNNING_TIMEOUT_SECONDS
+        if timeout_seconds is None
+        else max(5.0, float(timeout_seconds))
+    )
+    now = datetime.now(timezone.utc)
+    reaped: list[str] = []
+    try:
+        candidates = sorted(workspaces_root().glob("*/job.json"))
+    except OSError:
+        return reaped
+    for job_path in candidates:
+        try:
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(job, dict) or job.get("status") != STATUS_RUNNING:
+            continue
+        job_id = str(job.get("job_id") or "")
+        if not job_id:
+            continue
+        stamp = _parse_utc(job.get("updated_at"))
+        if stamp is None:
+            try:
+                stamp = datetime.fromtimestamp(
+                    job_path.stat().st_mtime, tz=timezone.utc
+                )
+            except OSError:
+                continue
+        if (now - stamp).total_seconds() <= limit:
+            continue
+        try:
+            finalize_job(
+                job_id,
+                STATUS_FAILED,
+                error=(
+                    f"Runner job '{job_id}' stayed in 'running' for more "
+                    f"than {limit:.0f} seconds and was marked failed "
+                    "automatically by the stale-job reaper (bridge restart "
+                    "mid-run or a hung silent engine)."
+                ),
+            )
+        except (RunnerError, OSError):
+            continue
+        reaped.append(job_id)
+    if reaped:
+        LOG.info(
+            "Stale-job reaper auto-failed %d wedged 'running' job(s): %s",
+            len(reaped),
+            ", ".join(reaped),
+        )
+    return reaped
+
+
 def input_path(job: dict[str, Any]) -> Path:
     job_dir = job_directory(str(job["job_id"]))
     path = job_dir / str(job.get("input_file") or "input.tif")
@@ -164,19 +287,145 @@ def input_path(job: dict[str, Any]) -> Path:
             422,
         )
     return path
+
+
+def ensure_single_band_input(source: Path, job_dir: Path) -> Path:
+    """Return a single-band GeoTIFF path, extracting band 1 when needed.
+
+    The three silent runners (Surfer, SNAP gpt.exe, QGIS qgis_process)
+    consume a single-band raster. Analysis pipelines may deliver multi-band
+    GeoTIFFs; instead of rejecting them, band 1 is extracted with rasterio
+    into a temporary single-band GeoTIFF (``input-band1.tif``) inside the
+    job directory and that path is handed to the engine. Single-band inputs
+    pass through untouched.
+    """
+    try:
+        with rasterio.open(source) as dataset:
+            if dataset.width * dataset.height > MAX_RASTER_PIXELS:
+                raise RunnerError(
+                    "The runner input grid exceeds the "
+                    f"{MAX_RASTER_PIXELS:,}-pixel processing limit.",
+                    413,
+                )
+            if dataset.count <= 1:
+                return source
+            band_count = dataset.count
+            data = dataset.read(1)
+            profile = dataset.meta.copy()
+            profile.update(count=1, dtype=data.dtype, nodata=dataset.nodata)
+            destination = job_dir / SINGLE_BAND_INPUT_NAME
+            with rasterio.open(destination, "w", **profile) as extracted:
+                extracted.write(data, 1)
+    except (rasterio.errors.RasterioError, OSError, ValueError) as exc:
+        raise RunnerError(
+            f"The input GeoTIFF could not be prepared as single-band: {exc}",
+            422,
+        ) from exc
+    LOG.info(
+        "Multi-band runner input (%d bands): band 1 was extracted to %s.",
+        band_count,
+        destination.name,
+    )
+    return destination
+
+
 # ------------------------------------------------------------- silent launch
+#: Live silent subprocesses keyed by the runner job that launched them.
+#: The bridge's hard execution-timeout guard (``_call_with_timeout``)
+#: abandons the worker thread that called :func:`run_silent`, so the only
+#: way it can still reach the wedged child (gpt.exe, qgis_process-*.bat,
+#: ...) is through this registry: ``kill_job_processes(job_id)`` force-kills
+#: the whole child tree. Every silent child therefore must register itself
+#: here for its whole lifetime.
+_LIVE_PROCESSES: dict[str, set[subprocess.Popen[Any]]] = {}
+_LIVE_PROCESSES_LOCK = threading.Lock()
+
+
+def register_job_process(job_id: str, process: subprocess.Popen[Any]) -> None:
+    with _LIVE_PROCESSES_LOCK:
+        _LIVE_PROCESSES.setdefault(job_id, set()).add(process)
+
+
+def unregister_job_process(job_id: str, process: subprocess.Popen[Any]) -> None:
+    with _LIVE_PROCESSES_LOCK:
+        processes = _LIVE_PROCESSES.get(job_id)
+        if processes is None:
+            return
+        processes.discard(process)
+        if not processes:
+            _LIVE_PROCESSES.pop(job_id, None)
+
+
+def _kill_process_tree(process: subprocess.Popen[Any]) -> None:
+    """Kill ``process`` and its whole child tree, then wait for it.
+
+    ``Popen.kill()`` alone would orphan grandchildren (the java.exe JVM
+    spawned by gpt.exe, the qgis_process.exe launched inside the .bat
+    wrapper's cmd.exe), so on Windows the kill walks the tree with
+    ``taskkill /F /T`` — itself windowless via CREATE_NO_WINDOW.
+    """
+    pid = process.pid
+    try:
+        if os.name == "nt":
+            subprocess.run(  # noqa: S603 (explicit argv)
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                shell=False,
+                capture_output=True,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=15.0,
+            )
+        process.kill()
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass  # already dead or unkillable; wait() below still reaps it
+    finally:
+        try:
+            process.wait(timeout=15.0)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+
+
+def kill_job_processes(job_id: str) -> int:
+    """Force-kill every silent child process tree launched for ``job_id``.
+
+    Returns the number of processes that were still tracked (and therefore
+    killed). Called when the bridge execution-timeout guard fires or when
+    the runner fails, so a wedged gpt.exe / qgis_process never outlives its
+    already-failed job.
+    """
+    with _LIVE_PROCESSES_LOCK:
+        processes = _LIVE_PROCESSES.pop(job_id, None)
+    if not processes:
+        return 0
+    for process in processes:
+        _kill_process_tree(process)
+    return len(processes)
+
+
 def run_silent(
     command: list[str],
     *,
     cwd: Path | None = None,
     timeout: float = 3600.0,
+    job_id: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Launch a tool with no window (CREATE_NO_WINDOW) and no shell."""
+    """Launch a tool with no window (CREATE_NO_WINDOW) and no shell.
+
+    The child is fully silent: no console window, no shell, and no stdin
+    (a headless tool blocked on an invisible stdin prompt would wedge the
+    job forever). When ``job_id`` is given the child is registered so the
+    bridge can force-kill the whole process tree via
+    :func:`kill_job_processes` if the outer ``_call_with_timeout``
+    execution guard fires first. The internal ``timeout`` is the
+    last-resort net: on expiry the child tree is force-killed and a
+    RunnerError carrying the real reason is raised so the job is finalized
+    'failed' instead of staying 'running' forever.
+    """
     kwargs: dict[str, Any] = {
         "shell": False,
-        "capture_output": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
         "text": True,
-        "timeout": timeout,
         "cwd": str(cwd) if cwd else None,
     }
     if os.name == "nt":
@@ -184,15 +433,34 @@ def run_silent(
     else:
         kwargs["start_new_session"] = True
     try:
-        return subprocess.run(command, **kwargs)  # noqa: S603 (explicit argv)
-    except subprocess.TimeoutExpired as exc:
-        raise RunnerError(
-            f"'{command[0]}' timed out after {timeout:.0f} seconds.", 504
-        ) from exc
+        process = subprocess.Popen(command, **kwargs)  # noqa: S603 (explicit argv)
     except OSError as exc:
         raise RunnerError(
             f"Could not launch '{command[0]}': {exc}", 503
         ) from exc
+
+    if job_id:
+        register_job_process(job_id, process)
+    try:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_tree(process)
+            raise RunnerError(
+                f"'{command[0]}' timed out after {timeout:.0f} seconds; "
+                "the silent subprocess tree was force-killed.",
+                504,
+            ) from exc
+        except OSError as exc:
+            raise RunnerError(
+                f"Could not run '{command[0]}': {exc}", 503
+            ) from exc
+    finally:
+        if job_id:
+            unregister_job_process(job_id, process)
+    return subprocess.CompletedProcess(
+        command, process.returncode, stdout, stderr
+    )
 
 
 # ------------------------------------------------------- subsurface analysis

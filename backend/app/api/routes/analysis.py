@@ -25,7 +25,15 @@ from app.processing.raster_pipeline import (
     RasterAsset,
     analyze_polygon,
 )
-from app.services.copernicus_dem import fetch_dem_matrix
+from app.services.copernicus_dem import (
+    CopernicusDEMError,
+    create_elevation_grid,
+    fetch_dem_matrix,
+    get_cached_grid,
+    grid_response,
+    read_elevation_at,
+    render_terrain_tile,
+)
 
 
 router = APIRouter(prefix="/analysis", tags=["analysis"])
@@ -186,7 +194,6 @@ def run_full_package_analysis(request: FullPackageRequest) -> Response:
             detail="A raster analysis is already running; retry after it completes.",
         )
     try:
-        from app.processing.raster_pipeline import analyze_polygon, RasterAsset
         result = analyze_polygon(
             filter_name=request.filter.value,
             assets={
@@ -209,7 +216,6 @@ def run_full_package_analysis(request: FullPackageRequest) -> Response:
             k2_constant=request.k2_constant,
         )
 
-        from app.services.copernicus_dem import fetch_dem_matrix, CopernicusDEMError
         try:
             dem_elevations, dem_license, dem_item_ids = fetch_dem_matrix(
                 request.geometry, result.crs, result.transform, result.values.shape[1], result.values.shape[0]
@@ -290,6 +296,7 @@ def run_full_package_analysis(request: FullPackageRequest) -> Response:
     finally:
         _ANALYSIS_SLOT.release()
 
+@router.post("/run")
 def run_analysis(request: AnalysisRequest) -> Response:
     if not _ANALYSIS_SLOT.acquire(blocking=False):
         raise HTTPException(
